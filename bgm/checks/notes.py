@@ -23,9 +23,24 @@ MELODY_LEAP_MIN_COUNT = 2       # 短いメロディで 1 回の跳躍だけで�
 # ---- 補助関数 ----
 
 def note_name(midi):
-    """MIDI 番号を音名にする（C4 = 60、シャープ表記）。小数（transpose: 0.5 など）は近い半音の名前にする。"""
-    midi = round(midi)
-    return f"{NAMES[midi % 12]}{midi // 12 - 1}"
+    """MIDI 番号を音名にする（C4 = 60、シャープ表記）。
+
+    小数（transpose: 0.5 など）は近い半音の名前に半音差を添える（108.5 -> "C8+0.5"）。範囲の端と同じ名前に見えないようにするため。
+    """
+    nearest = round(midi)
+    name = f"{NAMES[nearest % 12]}{nearest // 12 - 1}"
+    diff = round(midi - nearest, 3)
+    return f"{name}{diff:+g}" if diff else name
+
+
+def is_melody(part):
+    """メロディのパートか。role が melody のもののほか、role を書かない既存形式の melody という名前のパートも含む。"""
+    role = part.get("role")
+    return role == "melody" or (role is None and part.get("name") == "melody")
+
+
+def _number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 def instrument_name(name):
@@ -42,21 +57,22 @@ def instrument_range(name):
 def sounding_parts(ctx):
     """実際に聞こえるパート（notes.json の part と song の part の組）を song の順に返す。
 
-    mute のパート、volume が 0 以下のパート、どこかに solo があるときの solo でないパートは除く（mix と同じ判定）。
+    mute のパート、volume が 0 のパート、どこかに solo があるときの solo でないパートは除く（mix と同じ判定。
+    負の volume は位相が反転して混ざるので鳴っているとみなす）。
     """
     song_parts = {p.get("name"): p for p in ctx.song.get("parts", [])}
     solo = any(p.get("solo") for p in song_parts.values())
     for part in ctx.notes.get("parts", []):
         spec = song_parts.get(part["name"], {})
         volume = spec.get("volume", 0.8)
-        if spec.get("mute") or (solo and not spec.get("solo")) or (isinstance(volume, (int, float)) and volume <= 0):
+        if spec.get("mute") or (solo and not spec.get("solo")) or (_number(volume) and volume == 0):
             continue
         yield part, spec
 
 
 def pitched_events(part):
     """音程のあるイベント（midi が数のもの。小数の移調も含む）だけを返す。"""
-    return [e for e in part.get("events", []) if isinstance(e.get("midi"), (int, float)) and not isinstance(e.get("midi"), bool)]
+    return [e for e in part.get("events", []) if _number(e.get("midi"))]
 
 
 def top_line(events):
@@ -104,7 +120,7 @@ def check_range(ctx):
     for part, spec in sounding_parts(ctx):
         if part.get("type") == "drums":
             continue
-        octave = spec.get("octave", 0) if isinstance(spec.get("octave", 0), int) else 0
+        octave = spec.get("octave", 0) if _number(spec.get("octave", 0)) else 0  # 絶対音パートは小数も受け付ける
         outside = {}  # 楽器 -> [(bar, midi)]
         for e in pitched_events(part):
             bounds = instrument_range(e.get("instrument"))
@@ -132,7 +148,7 @@ def check_range(ctx):
 def check_melody_range(ctx):
     """メロディの音域が広すぎる（form の出現ごと）、または大きな跳躍が多い（曲全体）。条件ごとに 1 件の warning。"""
     for part, _ in sounding_parts(ctx):
-        if part.get("role") != "melody" or part.get("type") == "drums":
+        if not is_melody(part) or part.get("type") == "drums":
             continue
         line = top_line(pitched_events(part))
         if len(line) < 2:
@@ -142,8 +158,9 @@ def check_melody_range(ctx):
         wide = []  # (幅, 名前, 最低音, 最高音, 最初の小節, 最後の小節)
         for name, first, last in song_spans(ctx.song, ctx.notes.get("bars", 0)):
             midis = [m for _, b, m in line if first <= b <= last]
-            if midis and max(midis) - min(midis) > MELODY_SPAN_MAX:
-                wide.append((max(midis) - min(midis), name, min(midis), max(midis), first, last))
+            span = round(max(midis) - min(midis), 6) if midis else 0  # 小数の移調の浮動小数点誤差を吸収する
+            if span > MELODY_SPAN_MAX:
+                wide.append((span, name, min(midis), max(midis), first, last))
         if wide:
             span, name, lowest, highest, _, _ = max(wide, key=lambda w: w[0])
             where = f"{name} の中で" if name is not None else ""
@@ -154,7 +171,8 @@ def check_melody_range(ctx):
                                 f"{MELODY_SPAN_MAX} 半音（1.5 オクターブ）を超えています{more}",
                         hint="いちばん高い音か低い音のあたりを 1 オクターブ動かして、音域を狭めてください")
         path = line + line[:1] if ctx.notes.get("loop") else line  # ループでは末尾から先頭への移動も数える
-        leaps = [(b, abs(m - prev)) for (_, _, prev), (_, b, m) in pairwise(path) if abs(m - prev) >= MELODY_LEAP]
+        leaps = [(b, round(abs(m - prev), 6)) for (_, _, prev), (_, b, m) in pairwise(path)
+                 if round(abs(m - prev), 6) >= MELODY_LEAP]
         moves = len(path) - 1
         if len(leaps) >= MELODY_LEAP_MIN_COUNT and len(leaps) / moves > MELODY_LEAP_RATIO_MAX:
             yield Issue(level="warning", check="melody_range", part=part["name"], bars=_bars(b for b, _ in leaps),

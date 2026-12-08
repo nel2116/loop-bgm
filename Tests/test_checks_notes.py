@@ -39,7 +39,8 @@ def test_note_checks_come_first_in_registration_order():
     assert registered()[:2] == ["range", "melody_range"]
 
 
-@pytest.mark.parametrize("midi, name", [(60, "C4"), (61, "C#4"), (108, "C8"), (21, "A0"), (0, "C-1")])
+@pytest.mark.parametrize("midi, name", [(60, "C4"), (61, "C#4"), (108, "C8"), (21, "A0"), (0, "C-1"),
+                                        (108.5, "C8+0.5"), (59.75, "C4-0.25")])
 def test_note_name(midi, name):
     assert note_name(midi) == name
 
@@ -83,6 +84,8 @@ def test_fractional_pitch_is_checked():
     # transpose: 0.5 などで midi が小数になっても範囲と比べる。
     (issue,) = check_range(context(part("lead", [event(1, 0.0, 108.5)], role="counter")))
     assert issue.bars == (1,) and issue.hint == '"octave": -1'
+    # 丸めた名前が上限と同じ C8 に見えないよう、半音差を添える。
+    assert "C8+0.5" in issue.message and "C8+0.5。" in issue.message
 
 
 def test_hint_adds_to_current_octave_and_keeps_inside_notes_inside():
@@ -93,6 +96,13 @@ def test_hint_adds_to_current_octave_and_keeps_inside_notes_inside():
     # 下げると C4 が範囲外になるなら octave では直せないので文にする。
     events = [event(1, 0.0, 60, "flute"), event(2, 0.0, 108, "flute")]
     assert "octave" not in next(iter(check_range(context(part("lead", events, role="counter"))))).hint
+
+
+def test_hint_keeps_a_fractional_octave():
+    # 絶対音のフルートで octave: 1.5 のとき実音は 78 と 108。両方収めるには 0.5（-1 ではない）。
+    events = [event(1, 0.0, 78, "flute"), event(2, 0.0, 108, "flute")]
+    ctx = context(part("lead", events, role="counter", instrument="flute"), song_parts=[{"name": "lead", "octave": 1.5}])
+    assert next(iter(check_range(ctx))).hint == '"octave": 0.5'
 
 
 def test_synth_instruments_and_drums_are_not_checked():
@@ -109,6 +119,8 @@ def test_muted_and_non_solo_parts_are_skipped():
     assert list(check_range(context(a, b, song_parts=[{"name": "a", "mute": True}, {"name": "b"}])))[0].part == "b"
     assert [i.part for i in check_range(context(a, b, song_parts=[{"name": "a", "solo": True}, {"name": "b"}]))] == ["a"]
     assert [p["name"] for p, _ in sounding_parts(context(a, b))] == ["a", "b"]
+    # 負の volume は位相が反転して混ざるので鳴っている。
+    assert [i.part for i in check_range(context(a, b, song_parts=[{"name": "a", "volume": -0.5}, {"name": "b"}]))] == ["a", "b"]
 
 
 # ---- melody_range ----
@@ -145,6 +157,14 @@ def test_span_of_exactly_18_is_allowed():
     assert list(check_melody_range(context(part("melody", events)))) == []
 
 
+def test_span_of_exactly_18_with_fractional_transpose_is_allowed():
+    # 60.4 と 78.4 の差は浮動小数点では 18.000000000000007 になるが、18 半音として扱う。
+    events = [event(1, 0.0, 60.4), event(1, 2.0, 78.4)]
+    ctx = context(part("melody", events, instrument="square"), loop=False)
+    ctx.notes["loop"] = False
+    assert list(check_melody_range(ctx)) == []
+
+
 def test_many_octave_leaps_are_a_warning():
     # C4 と C5 を交互に 8 音: ループの折り返しを含む 8 回の移動がすべて 1 オクターブの跳躍。音域は 12 半音なので幅の警告は出ない。
     events = [event(1 + i // 4, float(i % 4), 60 + 12 * (i % 2)) for i in range(8)]
@@ -174,6 +194,9 @@ def test_chords_are_judged_by_their_top_note():
 def test_only_melody_role_is_checked():
     wide = [event(1, 0.0, 60), event(2, 0.0, 90)]
     assert list(check_melody_range(context(part("counter", wide, role="counter")))) == []
+    # role を書かない既存形式の melody パート（phase1_degrees など）は検査する。ほかの名前の role 無しは検査しない。
+    assert list(check_melody_range(context(part("melody", wide, role=None)))) != []
+    assert list(check_melody_range(context(part("lead", wide, role=None)))) == []
 
 
 # ---- 見本曲 ----
