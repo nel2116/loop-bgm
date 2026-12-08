@@ -170,6 +170,26 @@ def test_finish_remeasures_when_gating_changes():
     assert integrated_lufs(master) == pytest.approx(PROFILES["game"].lufs, abs=0.1)
     assert sample_peak_db(master) <= -1.0
 
+
+def test_finish_measures_input_below_the_absolute_gate_after_amplifying():
+    """元の音量では全区間が -70 LUFS 未満でも、増幅したあとで測って目標に合わせる（Codex 指摘）。"""
+    x = tone(1000, amp=0.0001)
+    assert not np.isfinite(integrated_lufs(x))
+    master, _ = mix.finish(song_for("game"), x, PROFILES["game"])
+    assert integrated_lufs(master) == pytest.approx(PROFILES["game"].lufs, abs=0.1)
+    assert sample_peak_db(master) <= -1.0
+
+
+def test_finish_measures_one_shots_after_the_end_fade():
+    """ワンショットは終わりのフェードを掛けた音で目標に合わせる（Codex 指摘）。"""
+    n = int(0.4 * SR)
+    x = np.zeros((n, 2), np.float32)
+    tail = int(0.05 * SR)
+    x[-tail:] = 0.1 * np.sin(2 * np.pi * 1000 * np.arange(tail) / SR)[:, None]
+    master, _ = mix.finish(song_for("game", loop=False), x, PROFILES["game"])
+    assert integrated_lufs(master) == pytest.approx(PROFILES["game"].lufs, abs=0.1)
+    assert sample_peak_db(master) <= -1.0 and master[-1].max() == 0
+
 def test_finish_stops_at_peak_ceiling():
     """ピークの大きい信号は目標に届かなくても -1 dBFS で頭打ち。"""
     x = tone(1000, amp=0.01)

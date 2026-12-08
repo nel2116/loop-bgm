@@ -121,31 +121,33 @@ def mix_stems(song, stems, profile):
 
 
 def finish(song, mixed, profile):
-    """積分ラウドネスを profile.lufs に合わせ、サンプルピークが PEAK_CEILING_DB を超えるなら超えない所まで下げる。
+    """ループしない曲は先に終わりをフェードし、その音の積分ラウドネスを profile.lufs に合わせる。
 
-    掛けたあとのラウドネスを測り直し、ゲートを通る区間が変わってずれた分を補正する（最大 LUFS_MAX_PASSES 回）。
-
-    そのうえで master.gain_db の減衰だけを掛け、ループしない曲は終わりをフェードする。
-    無音や短くて測れない入力は従来どおりピークを PEAK_CEILING_DB にそろえる。
+    サンプルピークが PEAK_CEILING_DB を超えるなら超えない所まで下げる（リミッターは使わない）。
+    絶対ゲート（-70 LUFS）を通る区間は音量で変わるので、掛けたあとで測り直して補正する（測定は最大 LUFS_MAX_PASSES 回）。
+    元の音量では測れない（全区間がゲート未満の）入力は、まずピークを PEAK_CEILING_DB にそろえてから測る。
+    無音や短くてそれでも測れない入力はピークをそろえたまま。最後に master.gain_db の減衰だけを掛ける。
     """
     mix = mixed
-    peak = float(np.abs(mix).max()) if mix.size else 0.0
-    ceiling = 10 ** (PEAK_CEILING_DB / 20)
-    lufs = integrated_lufs(mix)
-    if math.isfinite(lufs):
-        # 絶対ゲート（-70 LUFS）を通る区間は音量で変わるので、掛けた結果を測り直して補正する。
-        gain = 1.0
-        for _ in range(LUFS_MAX_PASSES):
-            gain = min(gain * 10 ** ((profile.lufs - lufs) / 20), ceiling / peak)
-            lufs = integrated_lufs(mix * np.float32(gain))
-            if not math.isfinite(lufs) or abs(lufs - profile.lufs) <= LUFS_TOLERANCE \
-                    or (gain >= ceiling / peak and lufs < profile.lufs):
-                break
-    else:
-        gain = ceiling / peak if peak > 0 else 1.0
-    gain *= 10 ** (min(0, song["master"]["gain_db"]) / 20)
-    mix *= np.float32(gain)
     if not song["loop"]:
         fade = min(len(mix), int(END_FADE_SECONDS * SR))
         mix[-fade:] *= np.linspace(1, 0, fade, dtype=np.float32)[:, None]
+    peak = float(np.abs(mix).max()) if mix.size else 0.0
+    gain = 1.0
+    if peak > 0:
+        limit = 10 ** (PEAK_CEILING_DB / 20) / peak
+        lufs = integrated_lufs(mix)
+        if not math.isfinite(lufs):
+            gain = limit
+            lufs = integrated_lufs(mix * np.float32(gain))
+        for _ in range(LUFS_MAX_PASSES):
+            if not math.isfinite(lufs) or abs(lufs - profile.lufs) <= LUFS_TOLERANCE:
+                break
+            corrected = min(gain * 10 ** ((profile.lufs - lufs) / 20), limit)
+            if corrected == gain:
+                break
+            gain = corrected
+            lufs = integrated_lufs(mix * np.float32(gain))
+    gain *= 10 ** (min(0, song["master"]["gain_db"]) / 20)
+    mix *= np.float32(gain)
     return mix, {"gain": float(gain)}
