@@ -23,7 +23,8 @@ MELODY_LEAP_MIN_COUNT = 2       # 短いメロディで 1 回の跳躍だけで�
 # ---- 補助関数 ----
 
 def note_name(midi):
-    """MIDI 番号を音名にする（C4 = 60、シャープ表記）。"""
+    """MIDI 番号を音名にする（C4 = 60、シャープ表記）。小数（transpose: 0.5 など）は近い半音の名前にする。"""
+    midi = round(midi)
     return f"{NAMES[midi % 12]}{midi // 12 - 1}"
 
 
@@ -41,20 +42,21 @@ def instrument_range(name):
 def sounding_parts(ctx):
     """実際に聞こえるパート（notes.json の part と song の part の組）を song の順に返す。
 
-    mute のパートと、どこかに solo があるときの solo でないパートは除く（mix と同じ判定）。
+    mute のパート、volume が 0 以下のパート、どこかに solo があるときの solo でないパートは除く（mix と同じ判定）。
     """
     song_parts = {p.get("name"): p for p in ctx.song.get("parts", [])}
     solo = any(p.get("solo") for p in song_parts.values())
     for part in ctx.notes.get("parts", []):
         spec = song_parts.get(part["name"], {})
-        if spec.get("mute") or (solo and not spec.get("solo")):
+        volume = spec.get("volume", 0.8)
+        if spec.get("mute") or (solo and not spec.get("solo")) or (isinstance(volume, (int, float)) and volume <= 0):
             continue
         yield part, spec
 
 
 def pitched_events(part):
-    """音程のあるイベント（midi が数のもの）だけを返す。"""
-    return [e for e in part.get("events", []) if isinstance(e.get("midi"), int)]
+    """音程のあるイベント（midi が数のもの。小数の移調も含む）だけを返す。"""
+    return [e for e in part.get("events", []) if isinstance(e.get("midi"), (int, float)) and not isinstance(e.get("midi"), bool)]
 
 
 def top_line(events):
@@ -81,12 +83,16 @@ def _bars(values):
     return tuple(sorted(set(values)))
 
 
-def _octave_hint(low_out, high_out, low, high):
-    """はみ出した音を範囲に戻す octave の書き方。上下両方にはみ出すときは文で返す。"""
-    if high_out and not low_out:
-        return f'"octave": -{math.ceil((max(high_out) - high) / 12)}'
-    if low_out and not high_out:
-        return f'"octave": {math.ceil((low - min(low_out)) / 12)}'
+def _octave_hint(midis, low, high, octave):
+    """その楽器で鳴らす音すべて（範囲内の音も）を範囲に入れる octave の値。今の octave に足して書く。
+
+    1 オクターブ単位で動かしても収まらないときは文で返す。
+    """
+    lowest, highest = min(midis), max(midis)
+    shifts = range(math.ceil((low - lowest) / 12), math.floor((high - highest) / 12) + 1)
+    if shifts:
+        shift = min(shifts, key=abs)
+        return f'"octave": {octave + shift}'
     return f"音の幅が {note_name(low)}〜{note_name(high)} に収まるように、高すぎる音と低すぎる音を書き直してください"
 
 
@@ -95,9 +101,10 @@ def _octave_hint(low_out, high_out, low, high):
 @note_check("range")
 def check_range(ctx):
     """楽器の鳴らせる高さの外にある音（サンプルが無い音）。パートごとに 1 件の error。"""
-    for part, _ in sounding_parts(ctx):
+    for part, spec in sounding_parts(ctx):
         if part.get("type") == "drums":
             continue
+        octave = spec.get("octave", 0) if isinstance(spec.get("octave", 0), int) else 0
         outside = {}  # 楽器 -> [(bar, midi)]
         for e in pitched_events(part):
             bounds = instrument_range(e.get("instrument"))
@@ -114,7 +121,8 @@ def check_range(ctx):
             kind = "高さ" if not low_out else "低さ" if not high_out else "高さ・低さ"
             phrases.append(f"{instrument_name(inst)}で鳴らせない{kind}の音があります"
                            f"（{', '.join(note_name(m) for m in midis)}。鳴らせるのは {note_name(low)}〜{note_name(high)}）")
-            hints.append(_octave_hint(low_out, high_out, low, high))
+            played = [e["midi"] for e in pitched_events(part) if e.get("instrument") == inst]
+            hints.append(_octave_hint(played, low, high, octave))
             bars.extend(b for b, _ in found)
         yield Issue(level="error", check="range", part=part["name"], bars=_bars(bars),
                     message="、".join(phrases), hint=" / ".join(dict.fromkeys(hints)))
@@ -145,8 +153,9 @@ def check_melody_range(ctx):
                         message=f"メロディの音域が{where} {span} 半音（{note_name(lowest)}〜{note_name(highest)}）あり、"
                                 f"{MELODY_SPAN_MAX} 半音（1.5 オクターブ）を超えています{more}",
                         hint="いちばん高い音か低い音のあたりを 1 オクターブ動かして、音域を狭めてください")
-        leaps = [(b, abs(m - prev)) for (_, _, prev), (_, b, m) in pairwise(line) if abs(m - prev) >= MELODY_LEAP]
-        moves = len(line) - 1
+        path = line + line[:1] if ctx.notes.get("loop") else line  # ループでは末尾から先頭への移動も数える
+        leaps = [(b, abs(m - prev)) for (_, _, prev), (_, b, m) in pairwise(path) if abs(m - prev) >= MELODY_LEAP]
+        moves = len(path) - 1
         if len(leaps) >= MELODY_LEAP_MIN_COUNT and len(leaps) / moves > MELODY_LEAP_RATIO_MAX:
             yield Issue(level="warning", check="melody_range", part=part["name"], bars=_bars(b for b, _ in leaps),
                         message=f"1 オクターブ以上の跳躍が {len(leaps)} 回あり、音の移動 {moves} 回の "

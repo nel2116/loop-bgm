@@ -5,7 +5,7 @@ import pytest
 from bgm.checks import CheckContext, registered
 from bgm.checks.notes import check_melody_range, check_range, note_name, sounding_parts, top_line
 from bgm.notes import build_notes
-from bgm.paths import SONGS, SR
+from bgm.paths import SR
 from bgm.profiles import PROFILES, resolve
 from bgm.render import load_song
 
@@ -79,6 +79,22 @@ def test_per_event_instrument_is_used_and_named():
     assert issue.bars == (1,) and issue.message.startswith("フルート（ロング）で") and "G3" in issue.message
 
 
+def test_fractional_pitch_is_checked():
+    # transpose: 0.5 などで midi が小数になっても範囲と比べる。
+    (issue,) = check_range(context(part("lead", [event(1, 0.0, 108.5)], role="counter")))
+    assert issue.bars == (1,) and issue.hint == '"octave": -1'
+
+
+def test_hint_adds_to_current_octave_and_keeps_inside_notes_inside():
+    # フルート（C4〜C7）で octave: 1 のとき実音 C5 と C8。-1 オクターブなら両方収まるので "octave": 0。
+    events = [event(1, 0.0, 72, "flute"), event(2, 0.0, 108, "flute")]
+    ctx = context(part("lead", events, role="counter", instrument="flute"), song_parts=[{"name": "lead", "octave": 1}])
+    assert next(iter(check_range(ctx))).hint == '"octave": 0'
+    # 下げると C4 が範囲外になるなら octave では直せないので文にする。
+    events = [event(1, 0.0, 60, "flute"), event(2, 0.0, 108, "flute")]
+    assert "octave" not in next(iter(check_range(context(part("lead", events, role="counter"))))).hint
+
+
 def test_synth_instruments_and_drums_are_not_checked():
     synth = part("synth", [event(1, 0.0, 127, "square")], instrument="square", role="counter")
     drums = part("drums", [dict(event(1, 0.0, 0), midi=None, drum="kick", instrument="kick")], type_="drums",
@@ -89,6 +105,7 @@ def test_synth_instruments_and_drums_are_not_checked():
 def test_muted_and_non_solo_parts_are_skipped():
     high = [event(1, 0.0, 120)]
     a, b = part("a", high, role="counter"), part("b", high, role="counter")
+    assert [i.part for i in check_range(context(a, b, song_parts=[{"name": "a", "volume": 0}, {"name": "b"}]))] == ["b"]
     assert list(check_range(context(a, b, song_parts=[{"name": "a", "mute": True}, {"name": "b"}])))[0].part == "b"
     assert [i.part for i in check_range(context(a, b, song_parts=[{"name": "a", "solo": True}, {"name": "b"}]))] == ["a"]
     assert [p["name"] for p, _ in sounding_parts(context(a, b))] == ["a", "b"]
@@ -101,7 +118,7 @@ def test_smooth_narrow_melody_gives_no_warning():
 
 
 def test_wide_melody_without_form_is_a_warning_over_the_whole_song():
-    events = scale() + [event(5, 0.0, 60 + 19), event(6, 0.0, 72)]  # 跳躍は 1 回だけ
+    events = scale() + [event(5, 0.0, 60 + 19), event(6, 0.0, 72), event(7, 0.0, 62)]  # 跳躍は 1 回だけ（ループの折り返しも小さい）
     (issue,) = check_melody_range(context(part("melody", events)))
     assert (issue.level, issue.check, issue.part) == ("warning", "melody_range", "melody")
     assert issue.bars == tuple(range(1, 9)) and "19 半音" in issue.message and "C4〜G5" in issue.message
@@ -124,19 +141,26 @@ def test_wide_section_is_a_warning_with_that_sections_bars():
 
 
 def test_span_of_exactly_18_is_allowed():
-    events = scale() + [event(5, 0.0, 78)]
+    events = scale() + [event(5, 0.0, 78), event(6, 0.0, 68), event(7, 0.0, 62)]
     assert list(check_melody_range(context(part("melody", events)))) == []
 
 
 def test_many_octave_leaps_are_a_warning():
-    # C4 と C5 を交互に 8 音: 7 回の移動がすべて 1 オクターブの跳躍。音域は 12 半音なので幅の警告は出ない。
+    # C4 と C5 を交互に 8 音: ループの折り返しを含む 8 回の移動がすべて 1 オクターブの跳躍。音域は 12 半音なので幅の警告は出ない。
     events = [event(1 + i // 4, float(i % 4), 60 + 12 * (i % 2)) for i in range(8)]
     (issue,) = check_melody_range(context(part("melody", events)))
-    assert issue.bars == (1, 2) and "7 回" in issue.message and "100%" in issue.message
+    assert issue.bars == (1, 2) and "8 回" in issue.message and "100%" in issue.message
+
+
+def test_loop_wrap_counts_as_a_leap():
+    # 1 小節で C4 → C5。ループすると C5 → C4 も跳ぶので 2 回 / 2 回。
+    events = [event(1, 0.0, 60), event(1, 2.0, 72)]
+    (issue,) = check_melody_range(context(part("melody", events)))
+    assert "2 回" in issue.message
 
 
 def test_single_leap_in_short_melody_is_not_a_warning():
-    events = [event(1, 0.0, 60), event(1, 1.0, 72), event(1, 2.0, 71)]
+    events = [event(1, 0.0, 60), event(1, 1.0, 72), event(1, 2.0, 71), event(1, 3.0, 64)]
     assert list(check_melody_range(context(part("melody", events)))) == []
 
 
@@ -154,7 +178,8 @@ def test_only_melody_role_is_checked():
 
 # ---- 見本曲 ----
 
-SONG_IDS = sorted(p.parent.name for p in SONGS.glob("*/song.json"))
+SONG_IDS = ["phase1_accompaniment", "phase1_acoustic", "phase1_arrangements", "phase1_comical", "phase1_degrees",
+            "phase1_drama_strings", "phase1_patterns", "phase1_variations", "proto_test"]  # 同梱の見本曲だけ
 
 
 @pytest.mark.parametrize("song_id", SONG_IDS)
