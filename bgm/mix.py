@@ -24,6 +24,7 @@ VOICE_BAND_DB = -3.0
 VOICE_BAND_ROLES = ("chords", "arrange", "rhythm")
 DEFAULT_PAN = {"bass": 0.0, "melody": 0.0, "rhythm": 0.0, "chords": -0.3, "arrange": 0.3}
 PAN_SPREAD = 0.2                # 同じ役割の 2 つめ以降を既定値から 0.2 ずつ外へ・内へ交互にずらす
+CENTERED_ROLES = ("bass", "melody")   # 仕様 5.4: いくつあっても中央（ずらさない）
 DEFAULT_VOLUME = 0.8
 END_FADE_SECONDS = 0.05
 LUFS_TOLERANCE = 0.05           # 掛けたあとで測り直し、目標とのずれがこれ以下になるまで補正する
@@ -45,7 +46,7 @@ def default_pans(song):
 
     同じ役割の k 番目（曲の parts の順、pan を書いたパートも数える）は、既定値から
     PAN_SPREAD × ceil(k/2) だけ、k が奇数なら外側へ、偶数なら内側へずらす（中央の役割は右を外側とする）。
-    役割がない、または表にない役割のパートは中央。
+    bass と melody は何パートあっても中央（仕様 5.4）。役割がない、または表にない役割のパートも中央。
     """
     pans, seen = {}, {}
     for part in song["parts"]:
@@ -55,8 +56,8 @@ def default_pans(song):
         if "pan" in part:
             continue
         base = DEFAULT_PAN.get(role)
-        if base is None:
-            pans[part["name"]] = 0.0
+        if base is None or role in CENTERED_ROLES:
+            pans[part["name"]] = base or 0.0
             continue
         outward = -1.0 if base < 0 else 1.0
         step = PAN_SPREAD * math.ceil(k / 2) * (1 if k % 2 else -1)
@@ -136,7 +137,8 @@ def finish(song, mixed, profile):
     gain = 1.0
     if peak > 0:
         limit = 10 ** (PEAK_CEILING_DB / 20) / peak
-        lufs = integrated_lufs(mix)
+        gain = min(gain, limit)   # 元から目標に合っていてもピークの上限は守る
+        lufs = integrated_lufs(mix * np.float32(gain))
         if not math.isfinite(lufs):
             gain = limit
             lufs = integrated_lufs(mix * np.float32(gain))

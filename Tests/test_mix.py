@@ -114,9 +114,13 @@ def test_default_pan_by_role_and_written_pan_kept():
         {"name": "a3", "role": "arrange"},
         {"name": "d", "type": "drums"},
         {"name": "x"},
+        {"name": "m2", "role": "melody"},
+        {"name": "b2", "role": "bass"},
+        {"name": "b3", "role": "bass"},
     ]}
     pans = mix.default_pans(song)
-    assert pans == {"m": 0.0, "b": 0.0, "c1": -0.3, "c2": -0.5, "c3": -0.1, "a1": 0.3, "a3": 0.1, "d": 0.0, "x": 0.0}
+    assert pans == {"m": 0.0, "b": 0.0, "m2": 0.0, "b2": 0.0, "b3": 0.0,
+                    "c1": -0.3, "c2": -0.5, "c3": -0.1, "a1": 0.3, "a3": 0.1, "d": 0.0, "x": 0.0}
     assert "a2" not in pans
 
 
@@ -189,6 +193,18 @@ def test_finish_measures_one_shots_after_the_end_fade():
     master, _ = mix.finish(song_for("game", loop=False), x, PROFILES["game"])
     assert integrated_lufs(master) == pytest.approx(PROFILES["game"].lufs, abs=0.1)
     assert sample_peak_db(master) <= -1.0 and master[-1].max() == 0
+
+
+def test_finish_keeps_peak_ceiling_when_already_on_target():
+    """目標 LUFS ちょうどでもピークが -1 dBFS を超えるなら下げる（Codex 指摘）。"""
+    x = tone(1000, amp=0.1)
+    x *= np.float32(10 ** ((PROFILES["game"].lufs - integrated_lufs(x)) / 20))
+    x[100] = 1.5
+    x *= np.float32(10 ** ((PROFILES["game"].lufs - integrated_lufs(x)) / 20))
+    assert integrated_lufs(x) == pytest.approx(PROFILES["game"].lufs, abs=0.01) and sample_peak_db(x) > 0
+    master, _ = mix.finish(song_for("game"), x, PROFILES["game"])
+    assert sample_peak_db(master) == pytest.approx(-1.0, abs=1e-3)
+
 
 def test_finish_stops_at_peak_ceiling():
     """ピークの大きい信号は目標に届かなくても -1 dBFS で頭打ち。"""
