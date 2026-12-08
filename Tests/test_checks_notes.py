@@ -4,9 +4,9 @@ import pytest
 
 from bgm.checks import CheckContext, registered
 from bgm.checks.notes import check_melody_range, check_range, note_name, sounding_parts, top_line
+from bgm.notes import build_notes
 from bgm.paths import SONGS, SR
 from bgm.profiles import PROFILES, resolve
-from bgm.notes import build_notes
 from bgm.render import load_song
 
 
@@ -20,9 +20,9 @@ def part(name, events, *, role="melody", instrument="xylophone", type_="notes"):
     return {"name": name, "role": role, "type": type_, "instrument": instrument, "events": events}
 
 
-def context(*parts, song_parts=None):
+def context(*parts, song_parts=None, **song_extra):
     song_parts = song_parts if song_parts is not None else [{"name": p["name"]} for p in parts]
-    song = {"id": "t", "usage": "video", "loop": True, "bars": 8, "parts": song_parts}
+    song = {"id": "t", "usage": "video", "loop": True, "bars": 8, "parts": song_parts, **song_extra}
     notes = {"song": "t", "version": 1, "tempo": 100, "beats_per_bar": 4, "bars": 8, "seconds": 19.2,
              "loop": True, "parts": list(parts)}
     return CheckContext(song=song, profile=PROFILES["video"], notes=notes, stems={}, master=None, sr=SR)
@@ -100,11 +100,27 @@ def test_smooth_narrow_melody_gives_no_warning():
     assert list(check_melody_range(context(part("melody", scale())))) == []
 
 
-def test_wide_melody_is_a_warning_with_extreme_bars():
+def test_wide_melody_without_form_is_a_warning_over_the_whole_song():
     events = scale() + [event(5, 0.0, 60 + 19), event(6, 0.0, 72)]  # 跳躍は 1 回だけ
     (issue,) = check_melody_range(context(part("melody", events)))
     assert (issue.level, issue.check, issue.part) == ("warning", "melody_range", "melody")
-    assert issue.bars == (1, 3, 5) and "19 半音" in issue.message and "C4〜G5" in issue.message
+    assert issue.bars == tuple(range(1, 9)) and "19 半音" in issue.message and "C4〜G5" in issue.message
+
+
+FORM = {"meter": "4/4", "form": ["A", "A'"], "sections": {"A": {"bars": 4}, "A'": {"bars": 4}}}
+
+
+def test_octave_up_repeat_in_a_form_is_not_a_warning():
+    # A（C4〜G4）と、それを 1 オクターブ上げた A'（C5〜G5）: 曲全体では 19 半音でも、セクションごとには 7 半音。
+    events = scale() + [dict(e, bar=e["bar"] + 4, time=e["time"] + 16, midi=e["midi"] + 12) for e in scale()]
+    assert list(check_melody_range(context(part("melody", events), **FORM))) == []
+    assert len(list(check_melody_range(context(part("melody", events))))) == 1  # form が無ければ曲全体で見る
+
+
+def test_wide_section_is_a_warning_with_that_sections_bars():
+    events = scale() + [dict(e, bar=e["bar"] + 4, time=e["time"] + 16) for e in scale()] + [event(6, 0.5, 80)]
+    (issue,) = check_melody_range(context(part("melody", events), **FORM))
+    assert issue.bars == (5, 6, 7, 8) and "A' の中で 20 半音（C4〜G#5）" in issue.message
 
 
 def test_span_of_exactly_18_is_allowed():

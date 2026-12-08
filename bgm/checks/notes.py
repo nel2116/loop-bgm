@@ -5,8 +5,10 @@
 """
 
 import math
+from itertools import pairwise
 
 from ..instruments import SAMPLED
+from ..structure import expand_form
 from . import Issue, note_check
 
 NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
@@ -65,6 +67,16 @@ def top_line(events):
     return [tops[k] for k in sorted(tops)]
 
 
+def song_spans(song, bars):
+    """form の出現ごとの (名前, 最初の小節, 最後の小節)。form の無い曲は曲全体を 1 つ（名前 None）で返す。"""
+    if "form" in song and "sections" in song:
+        try:
+            return [(o["name"], o["start_bar"], o["start_bar"] + o["bars"] - 1) for o in expand_form(song)]
+        except ValueError:
+            pass  # 曲の検証は load_song の役目。ここでは曲全体で見る
+    return [(None, 1, max(bars, 1))]
+
+
 def _bars(values):
     return tuple(sorted(set(values)))
 
@@ -110,22 +122,30 @@ def check_range(ctx):
 
 @note_check("melody_range")
 def check_melody_range(ctx):
-    """メロディの音域が広すぎる、または大きな跳躍が多い。条件ごとに 1 件の warning。"""
+    """メロディの音域が広すぎる（form の出現ごと）、または大きな跳躍が多い（曲全体）。条件ごとに 1 件の warning。"""
     for part, _ in sounding_parts(ctx):
         if part.get("role") != "melody" or part.get("type") == "drums":
             continue
         line = top_line(pitched_events(part))
         if len(line) < 2:
             continue
-        midis = [m for _, _, m in line]
-        lowest, highest = min(midis), max(midis)
-        if highest - lowest > MELODY_SPAN_MAX:
-            bars = [b for _, b, m in line if m in (lowest, highest)]
-            yield Issue(level="warning", check="melody_range", part=part["name"], bars=_bars(bars),
-                        message=f"メロディの音域が {highest - lowest} 半音（{note_name(lowest)}〜{note_name(highest)}）あり、"
-                                f"{MELODY_SPAN_MAX} 半音（1.5 オクターブ）を超えています",
+        # 幅は form の出現（セクション）ごとに見る。variation の octave_up などで A を 1 オクターブ上げた A' を
+        # 並べるのは意図した変化なので、曲全体の最高音と最低音の差では警告しない（#81）。
+        wide = []  # (幅, 名前, 最低音, 最高音, 最初の小節, 最後の小節)
+        for name, first, last in song_spans(ctx.song, ctx.notes.get("bars", 0)):
+            midis = [m for _, b, m in line if first <= b <= last]
+            if midis and max(midis) - min(midis) > MELODY_SPAN_MAX:
+                wide.append((max(midis) - min(midis), name, min(midis), max(midis), first, last))
+        if wide:
+            span, name, lowest, highest, _, _ = max(wide, key=lambda w: w[0])
+            where = f"{name} の中で" if name is not None else ""
+            more = f"（ほかに {len(wide) - 1} か所）" if len(wide) > 1 else ""
+            yield Issue(level="warning", check="melody_range", part=part["name"],
+                        bars=_bars(b for *_, first, last in wide for b in range(first, last + 1)),
+                        message=f"メロディの音域が{where} {span} 半音（{note_name(lowest)}〜{note_name(highest)}）あり、"
+                                f"{MELODY_SPAN_MAX} 半音（1.5 オクターブ）を超えています{more}",
                         hint="いちばん高い音か低い音のあたりを 1 オクターブ動かして、音域を狭めてください")
-        leaps = [(b, abs(m - prev)) for (_, _, prev), (_, b, m) in zip(line, line[1:]) if abs(m - prev) >= MELODY_LEAP]
+        leaps = [(b, abs(m - prev)) for (_, _, prev), (_, b, m) in pairwise(line) if abs(m - prev) >= MELODY_LEAP]
         moves = len(line) - 1
         if len(leaps) >= MELODY_LEAP_MIN_COUNT and len(leaps) / moves > MELODY_LEAP_RATIO_MAX:
             yield Issue(level="warning", check="melody_range", part=part["name"], bars=_bars(b for b, _ in leaps),
