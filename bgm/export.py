@@ -6,8 +6,10 @@ history/ と last_song.json は曲フォルダーに置いたまま。
 """
 
 import os
+import pathlib
 import re
 import shutil
+import tempfile
 import time
 
 import numpy as np
@@ -23,7 +25,8 @@ LONG_FADE_SECONDS = 8   # 長尺版の最後のフェードアウト（秒）
 STEM_PEAK = 0.999       # 書き出すステムのピークの上限（PCM_16 で切れないように）
 MP3_LEVEL = 0.45        # libsndfile の MP3 圧縮レベル（固定ビットレートで約 190 kbps）
 CHUNK = 8192            # 圧縮形式を書くときの 1 回のフレーム数。一度に書くと libsndfile の Vorbis がスタックを溢れさせる
-WINDOWS_RESERVED = {"con", "prn", "aux", "nul", *(f"{p}{d}" for p in ("com", "lpt") for d in "123456789")}
+STEM_NAME_MAX = 255 - len(".wav")  # ステムのファイル名（拡張子なし）の上限。名前は ASCII だけなので文字数＝バイト数
+WINDOWS_RESERVED ={"con", "prn", "aux", "nul", *(f"{p}{d}" for p in ("com", "lpt") for d in "123456789")}
 MP3_GAP_NOTE = "  MP3 は先頭に無音が入るため、プレイヤーによってはつなぎ目が少し途切れます（ループには OGG か WAV を使ってください）"
 
 
@@ -81,6 +84,7 @@ def _write_chunked(path, chunks, **kwargs):
     """CHUNK フレームずつ書く（OGG・MP3 は大きな配列を一度に渡すと Windows でスタックオーバーフローで落ちる）。
 
     soundfile の失敗は、書けなかったファイルを示す日本語の OSError にする（CLI がエラーとして表示する）。
+    書けたフレーム数が要求より少ないとき soundfile はエラーコードなしで AssertionError を出すので、それも同じにする。
     """
     try:
         with sf.SoundFile(path, "w", SR, 2, **kwargs) as f:
@@ -88,6 +92,8 @@ def _write_chunked(path, chunks, **kwargs):
                 f.write(block)
     except sf.LibsndfileError as e:
         raise OSError(f"{path} を書き出せませんでした: {e}") from e
+    except AssertionError as e:
+        raise OSError(f"{path} を書き出せませんでした（要求より少ないフレームしか書けませんでした）") from e
 
 
 def _remove(paths, message, log):
@@ -108,11 +114,11 @@ def _remove(paths, message, log):
 def _write_mp3(path, chunks, log):
     """MP3 を soundfile で書く。書けなければ（MP3 に対応しない libsndfile、開けないファイル）ログに出して False。
 
-    soundfile は書けたフレーム数が要求より少ないと（エラーコードなしで）AssertionError を出すので、それも失敗として扱う。
+    書けたフレーム数が足りないときも _write_chunked が OSError にするので、ここで失敗として扱う。
     """
     try:
         _write_chunked(path, chunks, format="MP3", subtype="MPEG_LAYER_III", compression_level=MP3_LEVEL, bitrate_mode="CONSTANT")
-    except (OSError, ValueError, TypeError, AssertionError) as e:
+    except (OSError, ValueError, TypeError) as e:
         log(f"  {path.name} の書き出しに失敗しました（soundfile の MP3 対応とファイルの状態を確かめてください）: {e}")
         try:
             path.unlink(missing_ok=True)
@@ -127,7 +133,12 @@ def _write_ogg(path, master, loop):
 
     out/ の一時ファイルに書いてタグまで付けてから置き換えるので、途中で失敗しても前回の OGG は残る。
     """
-    tmp = path.with_name(f"{path.stem}.tmp.ogg")
+    try:
+        fd, name = tempfile.mkstemp(prefix=f"{path.stem}.", suffix=".tmp.ogg", dir=path.parent)
+    except OSError as e:
+        raise OSError(f"{path} を書き出せませんでした（一時ファイルを作れません）: {e}") from e
+    os.close(fd)
+    tmp = pathlib.Path(name)
     try:
         _write_chunked(tmp, _chunks(master), format="OGG", subtype="VORBIS")
         if loop:
@@ -172,9 +183,12 @@ def write_outputs(folder, song, master, profile, *, mp3=True, log=print):
     作る形式は profile.outputs（"ogg"、"mp3"、"long"）で決め、mp3=False なら MP3 は作らない。
     今回作らない形式（と書き出しに失敗した MP3）の古いファイルは out/ から消す。
     """
+    song_id = song["id"]
+    if pathlib.PurePath(song_id).name != song_id or song_id.strip(" .") == "":
+        # load_song が検証済み。直接呼ばれても out/ の外（曲フォルダーなど）を書いたり消したりしない
+        raise OSError(f"曲 ID「{song_id}」はファイル名として使えないので書き出せません")
     out = folder / "out"
     out.mkdir(exist_ok=True)
-    song_id = song["id"]
     out_wav = out / f"{song_id}.wav"
     old_wav = folder / f"{song_id}.wav"
     previous = out_wav if out_wav.exists() else old_wav if old_wav.is_file() else None
@@ -226,13 +240,17 @@ def _stem_base(name):
 
 
 def _stem_file_names(names):
-    """パート名 → out/stems/ のファイル名。パートの並び順で決め、重なれば _2 などを付ける。"""
+    """パート名 → out/stems/ のファイル名。パートの並び順で決め、重なれば _2 などを付ける。
+
+    番号と .wav を付けても 1 つのファイル名の上限（255 文字）に収まるよう、元の名前を切り詰める。
+    """
     files, used = {}, set()
     for name in names:
         base = _stem_base(name)
-        stem, i = base, 2
+        stem, i = base[:STEM_NAME_MAX], 2
         while stem in used:
-            stem, i = f"{base}_{i}", i + 1
+            suffix = f"_{i}"
+            stem, i = f"{base[:STEM_NAME_MAX - len(suffix)]}{suffix}", i + 1
         used.add(stem)
         files[name] = f"{stem}.wav"
     return files

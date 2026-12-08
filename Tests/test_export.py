@@ -337,3 +337,59 @@ def test_render_game_song_writes_ogg_and_stems(tmp_path):
     assert not (out / "g.mp3").exists()
     for name in ("lead", "low"):
         assert sf.info(out / "stems" / f"{name}.wav").frames == sf.info(tmp_path / "stems" / f"{name}.wav").frames
+
+
+@pytest.mark.parametrize("song_id", ["../demo", "a/b", "a\b", "..", "x.", "con", "NUL.txt", "a:b"])
+def test_song_id_must_be_one_file_name(tmp_path, song_id):
+    """曲 ID は書き出すファイルの名前になる。out/ の外を指す ID は読み込みで止め、曲フォルダーのファイルを消さない。"""
+    folder = tmp_path / "song"
+    folder.mkdir()
+    (folder / "song.json").write_text(json.dumps({"id": song_id, "tempo": 120, "bars": 1, "parts": []}), encoding="utf-8")
+    with pytest.raises(render.SongError, match="1 つのファイル名"):
+        render.load_song(str(folder))
+
+
+def test_write_outputs_never_touches_files_outside_out(tmp_path):
+    """load_song が先に止める（上のテスト）。write_outputs が直接呼ばれたときも曲フォルダーのファイルを消さない。"""
+    folder, song = make_folder(tmp_path, "video", loop=False)
+    reference = folder / "demo.ogg"
+    reference.write_bytes(b"reference")
+    song["id"] = "../demo"
+    with pytest.raises(OSError, match="ファイル名として使えない"):
+        write(folder, song, master(), mp3=False)
+    assert reference.read_bytes() == b"reference"
+
+
+def test_ogg_temporary_file_does_not_replace_a_users_file(tmp_path, monkeypatch):
+    """OGG の一時ファイルは毎回別の名前。out/ に同じような名前のファイルがあっても上書きも削除もしない。"""
+    folder, song = make_folder(tmp_path, "game")
+    kept = folder / "out" / "ex.tmp.ogg"
+    kept.parent.mkdir()
+    kept.write_bytes(b"kept")
+    write(folder, song, master())
+    monkeypatch.setitem(sys.modules, "mutagen", None)
+    with pytest.raises(OSError, match="setup.ps1"):
+        write(folder, song, master())
+    assert kept.read_bytes() == b"kept"
+    assert sorted(p.name for p in (folder / "out").iterdir()) == ["ex.ogg", "ex.tmp.ogg", "ex.wav"]
+
+
+def test_short_write_of_long_wav_is_a_japanese_oserror(tmp_path, monkeypatch):
+    real = sf.SoundFile._array_io
+
+    def short(self, action, array, frames):
+        written = real(self, action, array, frames)
+        return written - 1 if str(self.name).endswith("_10min.wav") else written
+    monkeypatch.setattr(sf.SoundFile, "_array_io", short)
+    folder, song = make_folder(tmp_path, "video")
+    with pytest.raises(OSError, match="ex_10min.wav を書き出せませんでした"):
+        write(folder, song, master(), mp3=False)
+
+
+def test_long_stem_names_fit_with_number_and_extension(tmp_path):
+    names = ["a" * 249 + "+", "a" * 249 + "_", "b" * 300, "b" * 300 + "c"]
+    files = export._stem_file_names(names)
+    assert len(set(files.values())) == 4
+    assert all(len(f) <= 255 for f in files.values())
+    assert files[names[1]] == "a" * 249 + "_2.wav"
+    assert files[names[3]] == "b" * 249 + "_2.wav"
