@@ -231,3 +231,16 @@ The mix and master stages are the old code moved verbatim (same float32 operatio
 - Wave 2 file ownership: mix → `bgm/mix.py`; output → `bgm/export.py`; note checks → `bgm/checks/notes.py`; audio checks → `bgm/checks/audio.py`; each with its own test file. `bgm/pipeline.py`, `bgm/checks/__init__.py`, `bgm/report.py`, `bgm/notes.py`, `bgm/profiles.py` and `bgm/loudness.py` are shared contracts: change them only by updating this record first.
 - `--parts`/`--bars`/`--seam` (spec 5.6) will be options of `pipeline.run` that filter stems or slice the master before the write stage; not part of #75.
 - Moving the master breaks any local script that reads `songs/<id>/<id>.wav`; the repository's users are updated in #75.
+
+## Mix (#79)
+
+Wave 2 mix, implemented in `bgm/mix.py` (constants at its top; all provisional, to be tuned at the phase 2 listening check). Decided by the mix worker within issue #79.
+
+- Order inside `mix_stems`, per part: low cut and voice band (filters), then volume and pan, then sum. Filters multiply the FFT by the biquads' exact frequency response, as `loudness.k_weight` does. Loop songs are filtered as a ring of the loop length (circular), so the seam stays continuous; one-shots are zero-padded by 1 s.
+- Role of a part: `part["role"]`; a drum part (`_is_drums`) without a role counts as `rhythm`.
+- Low cut: 2nd-order Butterworth high-pass at 120 Hz on parts whose role is `melody`, `chords` or `arrange` and that are not drum parts. Not applied to `bass`, `rhythm`, any drum part (they may hold the kick) or parts without a role (legacy notation, often a bass line).
+- Voice band: when `profile.voice_band` (video, trpg), an RBJ peaking filter at 2 kHz, Q 2/3 (two octaves, 1-4 kHz), -3 dB on roles `chords`, `arrange` and `rhythm` (including role-less drum parts). Melody, bass and role-less note parts are left alone.
+- Default pan for parts without `pan`: bass 0, melody 0, rhythm 0, chords -0.3, arrange +0.3, other or no role 0. The k-th part of the same role (song order, counting parts with a written `pan`) moves by 0.2 x ceil(k/2) from the default, outward for odd k and inward for even k (outward is right for centered roles): chords -0.3, -0.5, -0.1, ...
+- Master (`finish`): gain to bring the integrated loudness to `profile.lufs`; if the sample peak would then exceed -1 dBFS, the gain is lowered to the -1 dBFS ceiling (no limiter; the shortfall is left for the audio checks). `master.gain_db` is then applied as attenuation only, and one-shots are faded as before. Input that cannot be measured (silence, shorter than 400 ms) is peak-normalized to -1 dBFS as before. `{"gain"}` is the total factor applied.
+- Measured on develop + #79 (synth-only songs): every song in `songs/` reaches its target exactly (-16.0 LUFS video/game, -20.0 trpg) with sample peaks between -2.8 and -13.4 dBFS, and no seam issue.
+- Equality: the mixed audio no longer matches the pre-#75 output. `Tests/test_pipeline.py` now checks that the master equals the mix and master stages applied to the cached `stems/`, and `Tests/verify_phase2_pipeline.py` compares the stems (not the masters) with the pre-split commit.

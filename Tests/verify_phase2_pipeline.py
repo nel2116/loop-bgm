@@ -1,7 +1,8 @@
-"""#75 の書き出しの段階分けで、songs/ の全曲のマスターが変わらないことを確かめる。
+"""#75 の書き出しの段階分けで、songs/ の全曲のパートの音（ステム）が変わらないことを確かめる。
 
-各曲を、段階分けの前のコミット（BASELINE）の bgm と、いまの bgm で書き出し、
-旧 songs/<id>/<id>.wav と新 out/<id>.wav のサンプルを比べる。録音音源（samples/）を使う曲も含むので CI では動かさない。
+各曲を、段階分けの前のコミット（BASELINE）の bgm と、いまの bgm で書き出し、両方の stems/<part>.wav のサンプルを比べる。
+#79 からミックスが用途（usage）に合わせて音を変えるので、マスター（out/<id>.wav）は比べない。
+録音音源（samples/）を使う曲も含むので CI では動かさない。
 
     python -X utf8 Tests/verify_phase2_pipeline.py --output %TEMP%/loopbgm75/verify
 """
@@ -68,10 +69,14 @@ def verify(output, baseline=BASELINE):
                 continue
             design = json.loads(song_file.read_text(encoding="utf-8"))
             master_id = design.get("id", song_id)
-            old, sr_old = sf.read(old_folder / f"{master_id}.wav", dtype="int16")
-            new, sr_new = sf.read(new_folder / "out" / f"{master_id}.wav", dtype="int16")
-            entry.update(equal=bool(sr_old == sr_new and old.shape == new.shape and np.array_equal(old, new)),
-                         frames=len(new), report=(new_folder / "out" / "report.json").exists(),
+            stems = {}
+            for part in design["parts"]:
+                old, sr_old = sf.read(old_folder / "stems" / f"{part['name']}.wav", dtype="float32")
+                new, sr_new = sf.read(new_folder / "stems" / f"{part['name']}.wav", dtype="float32")
+                stems[part["name"]] = bool(sr_old == sr_new and old.shape == new.shape and np.array_equal(old, new))
+            entry.update(equal=all(stems.values()), stems=stems,
+                         frames=len(sf.read(new_folder / "out" / f"{master_id}.wav", dtype="int16")[0]),
+                         report=(new_folder / "out" / "report.json").exists(),
                          notes=(new_folder / "build" / "notes.json").exists())
     report["success"] = all(e.get("equal") for e in report["songs"].values())
     (output / "verification.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

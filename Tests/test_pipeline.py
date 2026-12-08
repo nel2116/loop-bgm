@@ -1,4 +1,4 @@
-"""書き出しの段階分け（#75）: out/ の配置、report.json と build/notes.json の形、音が変わらないこと。
+"""書き出しの段階分け（#75）: out/ の配置、report.json と build/notes.json の形、マスターがステムのキャッシュから作られること。
 
 形式の契約は docs/design/phase2-pipeline.md の 2-4 節。
 """
@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from bgm import render
+from bgm import mix, profiles, render
 from bgm.checks import registered
 from bgm.paths import SR
 
@@ -46,26 +46,15 @@ def render_quiet(folder, **kwargs):
     return path, log
 
 
-def old_mix(song, folder):
-    """#75 より前の render_song の mix 部分の写し。stems/ に書かれたパートの音から混ぜ直す。"""
+def mix_from_stems(song, folder):
+    """stems/ に書かれたパートの音（キャッシュ）から、mix 段階と master 段階を呼び直した結果。
+
+    #79 でミックスが用途に合わせて音を変えるようになったので、#75 より前の mix との一致は比べない。
+    代わりに、パイプラインが stems/ のキャッシュと同じステムを mix に渡していること（ステムの一致）を確かめる。
+    """
     stems = {p["name"]: sf.read(folder / "stems" / f"{p['name']}.wav", dtype="float32", always_2d=True)[0] for p in song["parts"]}
-    n = max(len(a) for a in stems.values())
-    mix = np.zeros((n, 2), np.float32)
-    solo = [p for p in song["parts"] if p.get("solo")]
-    for part in song["parts"]:
-        if part.get("mute") or (solo and not part.get("solo")):
-            continue
-        a = stems[part["name"]]
-        gl, gr = render.pan_gains(part.get("pan", 0))
-        mix[:len(a)] += a * (np.array([gl, gr], np.float32) * np.float32(part.get("volume", 0.8)))
-    peak = np.abs(mix).max()
-    target = 10 ** (-1 / 20) * 10 ** (min(0, song["master"]["gain_db"]) / 20)
-    gain = target / peak if peak > 0 else 1.0
-    mix *= np.float32(gain)
-    if not song["loop"]:
-        fade = min(len(mix), int(0.05 * SR))
-        mix[-fade:] *= np.linspace(1, 0, fade, dtype=np.float32)[:, None]
-    return mix
+    master, _ = mix.finish(song, mix.mix_stems(song, stems, profiles.resolve(song)), profiles.resolve(song))
+    return master
 
 
 def assert_report_schema(doc, song_id):
@@ -110,8 +99,9 @@ def test_render_writes_out_report_and_notes(tmp_path):
     report = json.loads((folder / "out" / "report.json").read_text(encoding="utf-8"))
     assert_report_schema(report, "pipe")
     assert report["metrics"]["loop_seconds"] == 4.0
-    assert report["metrics"]["peak_db"] == pytest.approx(-1.0, abs=0.1)
-    assert -40 < report["metrics"]["lufs"] < 0
+    # game の目標 -16 LUFS に届くか、ピークの上限 -1 dBFS で頭打ちになる（#79）
+    assert report["metrics"]["peak_db"] <= -1.0
+    assert report["metrics"]["lufs"] == pytest.approx(-16.0, abs=0.5) or report["metrics"]["peak_db"] == pytest.approx(-1.0, abs=0.1)
 
     _, song = render.load_song(str(folder))
     notes = json.loads((folder / "build" / "notes.json").read_text(encoding="utf-8"))
@@ -146,12 +136,12 @@ def test_old_layout_is_rotated_into_history_and_removed(tmp_path):
     assert len(list((folder / "history").glob("*.wav"))) >= 1
 
 
-def test_master_equals_old_mix_code(tmp_path):
+def test_master_equals_mix_of_cached_stems(tmp_path):
     folder = write_song(tmp_path / "pipe")
     path, _ = render_quiet(folder)
     _, song = render.load_song(str(folder))
     expected = tmp_path / "expected.wav"
-    sf.write(expected, old_mix(song, folder), SR, subtype="PCM_16")
+    sf.write(expected, mix_from_stems(song, folder), SR, subtype="PCM_16")
     assert np.array_equal(sf.read(path, dtype="int16")[0], sf.read(expected, dtype="int16")[0])
 
 
@@ -181,13 +171,13 @@ def _example_songs():
 
 
 @pytest.mark.parametrize("song_id", list(_example_songs()))
-def test_example_song_master_equals_old_mix_code(tmp_path, song_id):
-    """songs/ の曲ごとに、新しい out/<id>.wav が #75 より前の mix の結果と同じサンプルになる。"""
+def test_example_song_master_equals_mix_of_cached_stems(tmp_path, song_id):
+    """songs/ の曲ごとに、out/<id>.wav が stems/ のキャッシュを mix・master に通した結果と同じサンプルになる。"""
     folder = tmp_path / song_id
     shutil.copytree(ROOT / "songs" / song_id, folder,
                     ignore=shutil.ignore_patterns("stems", "out", "build", "history", "*.wav", "*.mp3"))
     path, _ = render_quiet(folder)
     _, song = render.load_song(str(folder))
     expected = tmp_path / "expected.wav"
-    sf.write(expected, old_mix(song, folder), SR, subtype="PCM_16")
+    sf.write(expected, mix_from_stems(song, folder), SR, subtype="PCM_16")
     assert np.array_equal(sf.read(path, dtype="int16")[0], sf.read(expected, dtype="int16")[0])
