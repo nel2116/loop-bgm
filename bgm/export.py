@@ -18,10 +18,12 @@ from .paths import SR
 
 HISTORY_KEEP = 10
 LONG_MINUTES = 10       # 長尺版の長さ（分）。利用者が選ぶオプションは後の issue
+LONG_SECONDS = LONG_MINUTES * 60  # 長尺版の実際の長さ（秒）。ファイル名は LONG_MINUTES から作る
 LONG_FADE_SECONDS = 8   # 長尺版の最後のフェードアウト（秒）
 STEM_PEAK = 0.999       # 書き出すステムのピークの上限（PCM_16 で切れないように）
 MP3_LEVEL = 0.45        # libsndfile の MP3 圧縮レベル（固定ビットレートで約 190 kbps）
 CHUNK = 8192            # 圧縮形式を書くときの 1 回のフレーム数。一度に書くと libsndfile の Vorbis がスタックを溢れさせる
+WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 MP3_GAP_NOTE = "  MP3 は先頭に無音が入るため、プレイヤーによってはつなぎ目が少し途切れます（ループには OGG か WAV を使ってください）"
 
 
@@ -65,7 +67,7 @@ def _long_chunks(master, seconds, fade_seconds):
         yield block
 
 
-def long_version(master, seconds=LONG_MINUTES * 60, fade_seconds=LONG_FADE_SECONDS):
+def long_version(master, seconds=LONG_SECONDS, fade_seconds=LONG_FADE_SECONDS):
     """ループを繰り返して seconds 秒（元が長ければ元の長さ）にし、最後の fade_seconds 秒をフェードアウトした配列。"""
     return np.concatenate(list(_long_chunks(master, seconds, fade_seconds)))
 
@@ -89,16 +91,18 @@ def _write_chunked(path, chunks, **kwargs):
 
 
 def _remove(paths, message, log):
-    """paths を消して、消せた名前を message に続けて 1 行ログに出す。消せなかったものもログに出して続ける。"""
-    removed = []
+    """paths を消して、消せた名前を message に続けて 1 行ログに出す。消せなかったものもログに出して続け、そのパスを返す。"""
+    removed, failed = [], []
     for p in paths:
         try:
             p.unlink(missing_ok=True)
             removed.append(p.name)
         except OSError as e:
             log(f"  {p.name} を消せませんでした: {e}")
+            failed.append(p)
     if removed:
         log(f"  {message}: {', '.join(removed)}")
+    return failed
 
 
 def _write_mp3(path, chunks, log):
@@ -178,7 +182,7 @@ def write_outputs(folder, song, master, profile, *, mp3=True, log=print):
             if loop:
                 log(MP3_GAP_NOTE)
     if loop and "long" in wants:
-        long = (master, LONG_MINUTES * 60, LONG_FADE_SECONDS)
+        long = (master, LONG_SECONDS, LONG_FADE_SECONDS)
         _write_chunked(paths["long_wav"], _long_chunks(*long), format="WAV", subtype="PCM_16")
         written["long_wav"] = paths["long_wav"]
         if make_mp3:
@@ -191,15 +195,21 @@ def write_outputs(folder, song, master, profile, *, mp3=True, log=print):
     return written
 
 
-def _stem_file_names(names):
-    """パート名 → out/stems/ のファイル名。フォルダーの区切りなどファイル名に使えない文字は _ にし、重なれば番号を付ける。"""
-    files, used = {}, set()
+def _stem_file_names(names, taken):
+    """パート名 → out/stems/ のファイル名。
+
+    フォルダーの区切りなどファイル名に使えない文字は _ にし、Windows の予約名（NUL など）には先頭に _ を付ける。
+    ほかのパートや taken（利用者が置いたファイルの小文字の名前）と大文字・小文字を無視して重なれば番号を付ける。
+    """
+    files, used = {}, set(taken)
     for name in names:
         base = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name).strip(" .") or "_"
+        if base.split(".")[0].strip(" ").upper() in WINDOWS_RESERVED:
+            base = f"_{base}"
         stem, i = base, 2
-        while stem.lower() in used:
+        while f"{stem}.wav".lower() in used:
             stem, i = f"{base}_{i}", i + 1
-        used.add(stem.lower())
+        used.add(f"{stem}.wav".lower())
         files[name] = f"{stem}.wav"
     return files
 
@@ -209,7 +219,7 @@ def write_stems(folder, song, stems, *, log=print):
 
     どれかのステムのピークが 1 を超えるときは、PCM_16 で切れないよう全パートに同じ減衰を掛ける（パート間の比は変えない）。
     前回このレンダーが書いたステム（build/stems_export.json）のうち、いまの曲に無いものだけを消す。利用者が置いた
-    ファイルには触らない。
+    ファイルには触らず、名前が重なればステムのほうを別名にする。消せなかったステムは記録に残し、次回また消す。
     """
     folder_out = folder / "out" / "stems"
     folder_out.mkdir(parents=True, exist_ok=True)
@@ -218,8 +228,11 @@ def write_stems(folder, song, stems, *, log=print):
         previous = json.loads(record.read_text(encoding="utf-8"))["files"]
     except (OSError, ValueError, KeyError, TypeError):
         previous = []
+    previous = [f for f in previous if isinstance(f, str) and Path(f).name == f]
+    managed = {f.lower() for f in previous}
+    taken = {p.name.lower() for p in folder_out.iterdir() if p.name.lower() not in managed}
     names = [p["name"] for p in song["parts"] if p["name"] in stems]
-    files = _stem_file_names(names)
+    files = _stem_file_names(names, taken)
     peak = max((float(np.abs(stems[n]).max()) for n in names if len(stems[n])), default=0.0)
     gain = np.float32(STEM_PEAK / peak) if peak > STEM_PEAK else np.float32(1.0)
     if gain < 1:
@@ -230,9 +243,10 @@ def write_stems(folder, song, stems, *, log=print):
         _write_chunked(path, _chunks(stems[name] * gain), format="WAV", subtype="PCM_16")
         written[name] = path
     keep = set(files.values())
-    stale = [folder_out / f for f in previous if isinstance(f, str) and f not in keep and Path(f).name == f
-             and (folder_out / f).is_file()]
-    _remove(stale, "いまの曲に無いパートのステムを片付けました", log)
+    keep_lower = {f.lower() for f in keep}
+    stale = [folder_out / f for f in previous if f.lower() not in keep_lower and (folder_out / f).is_file()]
+    failed = _remove(stale, "いまの曲に無いパートのステムを片付けました", log)
     record.parent.mkdir(exist_ok=True)
-    record.write_text(json.dumps({"files": sorted(keep)}, ensure_ascii=False, indent=1), encoding="utf-8")
+    files_kept = sorted(keep | {p.name for p in failed})
+    record.write_text(json.dumps({"files": files_kept}, ensure_ascii=False, indent=1), encoding="utf-8")
     return written

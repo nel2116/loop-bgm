@@ -20,6 +20,14 @@ from bgm.profiles import PROFILES
 LONG_SECONDS = export.LONG_MINUTES * 60
 
 
+@pytest.fixture(autouse=True)
+def short_long_version(request, monkeypatch):
+    """高速テストでは長尺版を 6 秒（フェード 1 秒）にする。実尺は slow のテストだけで確かめる。"""
+    if request.node.get_closest_marker("slow") is None:
+        monkeypatch.setattr(export, "LONG_SECONDS", 6)
+        monkeypatch.setattr(export, "LONG_FADE_SECONDS", 1)
+
+
 def make_folder(tmp_path, usage, loop=True):
     folder = tmp_path / "song"
     folder.mkdir(parents=True)
@@ -83,14 +91,23 @@ def test_one_shot_ogg_has_no_loop_tags_and_no_long_version(tmp_path):
 def test_video_writes_mp3_and_long_version_without_ffmpeg(tmp_path, monkeypatch):
     no_ffmpeg(monkeypatch, tmp_path)
     folder, song = make_folder(tmp_path, "video")
-    audio = master()
-    written, log = write(folder, song, audio)
+    written, log = write(folder, song, master())
     out = folder / "out"
     assert written == {"wav": out / "ex.wav", "mp3": out / "ex.mp3",
                        "long_wav": out / "ex_10min.wav", "long_mp3": out / "ex_10min.mp3"}
     assert all(p.stat().st_size > 0 for p in written.values())
     assert sf.info(out / "ex.mp3").samplerate == SR
+    assert sf.info(out / "ex_10min.wav").frames == 6 * SR
     assert export.MP3_GAP_NOTE in log
+
+
+@pytest.mark.slow
+def test_long_version_is_ten_minutes_with_a_fade(tmp_path, monkeypatch):
+    no_ffmpeg(monkeypatch, tmp_path)
+    folder, song = make_folder(tmp_path, "video")
+    audio = master()
+    write(folder, song, audio)
+    out = folder / "out"
 
     long, sr = sf.read(out / "ex_10min.wav", dtype="float32", always_2d=True)
     assert sr == SR and len(long) >= LONG_SECONDS * SR
@@ -222,6 +239,54 @@ def test_missing_mutagen_names_setup(tmp_path, monkeypatch):
         write(folder, song, master())
     folder2, song2 = make_folder(tmp_path / "video", "video")
     assert "wav" in write(folder2, song2, master(), mp3=False)[0]
+
+
+def test_stems_do_not_overwrite_a_users_file(tmp_path):
+    folder, _ = make_folder(tmp_path, "game")
+    stem_dir = folder / "out" / "stems"
+    stem_dir.mkdir(parents=True)
+    user = stem_dir / "Reference.wav"
+    sf.write(user, master(0.25), SR)
+    before = user.read_bytes()
+    song = {"id": "ex", "parts": [{"name": "reference"}]}
+    written = export.write_stems(folder, song, {"reference": master(0.5)}, log=lambda *_: None)
+    assert written["reference"] == stem_dir / "reference_2.wav"
+    assert user.read_bytes() == before
+    export.write_stems(folder, {"id": "ex", "parts": []}, {}, log=lambda *_: None)
+    assert user.exists() and not written["reference"].exists()
+
+
+def test_renaming_a_part_by_case_keeps_its_stem(tmp_path):
+    folder, _ = make_folder(tmp_path, "game")
+    export.write_stems(folder, {"id": "ex", "parts": [{"name": "lead"}]}, {"lead": master(0.5)}, log=lambda *_: None)
+    written = export.write_stems(folder, {"id": "ex", "parts": [{"name": "Lead"}]}, {"Lead": master(0.5)}, log=lambda *_: None)
+    assert written["Lead"].name == "Lead.wav"
+    assert [p.name.lower() for p in (folder / "out" / "stems").iterdir()] == ["lead.wav"]
+
+
+def test_stem_names_avoid_windows_reserved_names():
+    files = export._stem_file_names([".NUL", "con", "Com1.x", "console"], set())
+    assert files == {".NUL": "_NUL.wav", "con": "_con.wav", "Com1.x": "_Com1.x.wav", "console": "console.wav"}
+
+
+def test_stem_that_could_not_be_removed_is_retried(tmp_path, monkeypatch):
+    folder, _ = make_folder(tmp_path, "game")
+    both = {"id": "ex", "parts": [{"name": "lead"}, {"name": "low"}]}
+    stems = {"lead": master(0.5), "low": master(0.5)}
+    export.write_stems(folder, both, stems, log=lambda *_: None)
+    only_lead = {"id": "ex", "parts": [{"name": "lead"}]}
+    real_unlink = type(tmp_path).unlink
+    def locked(self, *args, **kwargs):
+        if self.name == "low.wav":
+            raise PermissionError("使用中")
+        return real_unlink(self, *args, **kwargs)
+    monkeypatch.setattr(type(tmp_path), "unlink", locked)
+    log = []
+    export.write_stems(folder, only_lead, stems, log=log.append)
+    assert any("low.wav を消せませんでした" in line for line in log)
+    monkeypatch.undo()
+    export.write_stems(folder, only_lead, stems, log=lambda *_: None)
+    assert not (folder / "out" / "stems" / "low.wav").exists()
 
 
 def test_stem_names_stay_inside_out_stems(tmp_path):
