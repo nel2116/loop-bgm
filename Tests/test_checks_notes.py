@@ -98,23 +98,15 @@ def test_hint_adds_to_current_octave_and_keeps_inside_notes_inside():
     assert "octave" not in next(iter(check_range(context(part("lead", events, role="counter"))))).hint
 
 
-def test_hint_does_not_suggest_an_octave_degree_melodies_reject():
-    # 度数のメロディ（phrases）で octave: 5 のグロッケン（G4〜）に C4。octave: 6 は基準オクターブ 10 になり通らないので文にする。
+def test_degree_melodies_get_a_rewrite_hint_instead_of_octave():
+    # 度数のメロディ（phrases）は生成器ごとの制約を確かめきれないので、octave で直せる場合でも書き直しを案内する。
     events = [event(1, 0.0, 60, "glockenspiel")]
-    ctx = context(part("melody", events, instrument="glockenspiel"),
-                  song_parts=[{"name": "melody", "octave": 5, "phrases": {"A": "1,,,,,"}}])
-    assert "octave" not in next(iter(check_range(ctx))).hint
-    # 通る値（octave: 0 から 1）ならそのまま出す。
     ctx = context(part("melody", events, instrument="glockenspiel"), song_parts=[{"name": "melody", "phrases": {}}])
+    (issue,) = check_range(ctx)
+    assert "octave" not in issue.hint and "書き直して" in issue.hint
+    # 同じ音を直接書いたパートなら octave を勧める。
+    ctx = context(part("melody", events, instrument="glockenspiel"), song_parts=[{"name": "melody"}])
     assert next(iter(check_range(ctx))).hint == '"octave": 1'
-
-
-def test_hint_does_not_suggest_an_octave_that_pushes_the_degree_pitch_below_midi_0():
-    # 度数のメロディで transpose: 97。実音 97 はフルートの上限 C7 (96) を超えるが、octave: -1 では移調前の音が -12 になり通らない。
-    events = [event(1, 0.0, 97, "flute")]
-    ctx = context(part("melody", events, instrument="flute"),
-                  song_parts=[{"name": "melody", "transpose": 97, "phrases": {"A": "1,,,,,"}}])
-    assert "octave" not in next(iter(check_range(ctx))).hint
 
 
 def test_hint_keeps_a_fractional_octave():
@@ -185,17 +177,18 @@ def test_span_of_exactly_18_with_fractional_transpose_is_allowed():
 
 
 def test_many_octave_leaps_are_a_warning():
-    # C4 と C5 を交互に 8 音: ループの折り返しを含む 8 回の移動がすべて 1 オクターブの跳躍。音域は 12 半音なので幅の警告は出ない。
+    # C4 と C5 を交互に 8 音: 7 回の移動がすべて 1 オクターブの跳躍。音域は 12 半音なので幅の警告は出ない。
     events = [event(1 + i // 4, float(i % 4), 60 + 12 * (i % 2)) for i in range(8)]
     (issue,) = check_melody_range(context(part("melody", events)))
-    assert issue.bars == (1, 2) and "8 回" in issue.message and "100%" in issue.message
+    assert issue.bars == (1, 2) and "7 回" in issue.message and "100%" in issue.message
 
 
-def test_loop_wrap_counts_as_a_leap():
-    # 1 小節で C4 → C5。ループすると C5 → C4 も跳ぶので 2 回 / 2 回。
-    events = [event(1, 0.0, 60), event(1, 2.0, 72)]
-    (issue,) = check_melody_range(context(part("melody", events)))
-    assert "2 回" in issue.message
+def test_leaps_across_section_boundaries_and_the_loop_wrap_are_not_counted():
+    # 1 小節の A（C4 D4 E4 C4）と 1 オクターブ上の A'。境目（C4 → C5）と折り返し（C5 → C4）は数えない。
+    a = [event(1, float(i), m) for i, m in enumerate([60, 62, 64, 60])]
+    events = a + [dict(e, bar=2, time=e["time"] + 4, midi=e["midi"] + 12) for e in a]
+    form = {"meter": "4/4", "form": ["A", "A'"], "sections": {"A": {"bars": 1}, "A'": {"bars": 1}}}
+    assert list(check_melody_range(context(part("melody", events), **form))) == []
 
 
 def test_single_leap_in_short_melody_is_not_a_warning():

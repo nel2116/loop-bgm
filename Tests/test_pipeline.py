@@ -12,8 +12,9 @@ import pytest
 import soundfile as sf
 
 from bgm import render
-from bgm.checks import registered
+from bgm.checks import Issue, registered
 from bgm.paths import SR
+from bgm.pipeline import issue_line
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -191,3 +192,9 @@ def test_example_song_master_equals_old_mix_code(tmp_path, song_id):
     expected = tmp_path / "expected.wav"
     sf.write(expected, old_mix(song, folder), SR, subtype="PCM_16")
     assert np.array_equal(sf.read(path, dtype="int16")[0], sf.read(expected, dtype="int16")[0])
+
+
+def test_issue_line_names_the_part_and_bars():
+    issue = Issue(level="error", check="range", part="melody", bars=(3, 4, 5, 8), message="高すぎます", hint=None)
+    assert issue_line(issue) == "[melody] 3〜5, 8小節目: 高すぎます"
+    assert issue_line(Issue(level="warning", check="seam_level", part=None, bars=(), message="差があります", hint=None)) == "差があります"

@@ -5,7 +5,6 @@
 """
 
 import math
-from itertools import pairwise
 
 from ..instruments import SAMPLED
 from ..structure import expand_form
@@ -18,9 +17,6 @@ MELODY_SPAN_MAX = 18            # メロディの最高音と最低音の差の�
 MELODY_LEAP = 12                # これ以上の上下を大きな跳躍とみなす（半音、1 オクターブ）
 MELODY_LEAP_RATIO_MAX = 0.10    # 大きな跳躍が音の移動全体に占める割合の上限
 MELODY_LEAP_MIN_COUNT = 2       # 短いメロディで 1 回の跳躍だけで警告しないための下限
-
-# 度数で書くメロディ（phrases）の octave は基準オクターブ 4 に足して -1〜9 に収まる値だけが通る（theory.degree_to_midi）
-DEGREE_OCTAVE_RANGE = (-5, 5)
 
 
 # ---- 補助関数 ----
@@ -102,25 +98,21 @@ def _bars(values):
     return tuple(sorted(set(values)))
 
 
-def _octave_hint(midis, low, high, octave, allowed=None, transpose=0):
+def _rewrite_hint(low, high):
+    return f"音の幅が {note_name(low)}〜{note_name(high)} に収まるように、高すぎる音と低すぎる音を書き直してください"
+
+
+def _octave_hint(midis, low, high, octave):
     """その楽器で鳴らす音すべて（範囲内の音も）を範囲に入れる octave の値。今の octave に足して書く。
 
-    1 オクターブ単位で動かしても収まらないとき、または allowed (min, max) が与えられ（度数のメロディ）、
-    結果の octave がその外になるか移調前の音（実音 - transpose）が MIDI 0〜127 を外れるときは文で返す。
+    1 オクターブ単位で動かしても収まらないときは文で返す。
     """
     lowest, highest = min(midis), max(midis)
-
-    def accepted(shift):
-        if allowed is None:
-            return True
-        return (allowed[0] <= octave + shift <= allowed[1]
-                and 0 <= lowest - transpose + 12 * shift and highest - transpose + 12 * shift <= 127)
-
-    shifts = [s for s in range(math.ceil((low - lowest) / 12), math.floor((high - highest) / 12) + 1) if accepted(s)]
+    shifts = range(math.ceil((low - lowest) / 12), math.floor((high - highest) / 12) + 1)
     if shifts:
         shift = min(shifts, key=abs)
         return f'"octave": {octave + shift}'
-    return f"音の幅が {note_name(low)}〜{note_name(high)} に収まるように、高すぎる音と低すぎる音を書き直してください"
+    return _rewrite_hint(low, high)
 
 
 # ---- チェック ----
@@ -149,9 +141,9 @@ def check_range(ctx):
             phrases.append(f"{instrument_name(inst)}で鳴らせない{kind}の音があります"
                            f"（{', '.join(note_name(m) for m in midis)}。鳴らせるのは {note_name(low)}〜{note_name(high)}）")
             played = [e["midi"] for e in pitched_events(part) if e.get("instrument") == inst]
-            allowed = DEGREE_OCTAVE_RANGE if "phrases" in spec else None
-            transpose = spec.get("transpose", 0) if _number(spec.get("transpose", 0)) else 0
-            hints.append(_octave_hint(played, low, high, octave, allowed, transpose))
+            # 度数で書くメロディ（phrases）の octave は基準オクターブ・移調前の音・変奏で休む音など生成器ごとの制約があり、
+            # ここでは確かめきれないので octave は勧めず、音の書き直しを案内する（#81 のユーザー判断）。
+            hints.append(_rewrite_hint(low, high) if "phrases" in spec else _octave_hint(played, low, high, octave))
             bars.extend(b for b, _ in found)
         yield Issue(level="error", check="range", part=part["name"], bars=_bars(bars),
                     message="、".join(phrases), hint=" / ".join(dict.fromkeys(hints)))
@@ -159,7 +151,7 @@ def check_range(ctx):
 
 @note_check("melody_range")
 def check_melody_range(ctx):
-    """メロディの音域が広すぎる（form の出現ごと）、または大きな跳躍が多い（曲全体）。条件ごとに 1 件の warning。"""
+    """メロディの音域が広すぎる、または大きな跳躍が多い（どちらも form の出現ごと）。条件ごとに 1 件の warning。"""
     for part, _ in sounding_parts(ctx):
         if not is_melody(part) or part.get("type") == "drums":
             continue
@@ -168,9 +160,14 @@ def check_melody_range(ctx):
             continue
         # 幅は form の出現（セクション）ごとに見る。variation の octave_up などで A を 1 オクターブ上げた A' を
         # 並べるのは意図した変化なので、曲全体の最高音と最低音の差では警告しない（#81）。
+        # 跳躍も出現の中だけで数え、セクションの境目と曲の折り返しをまたぐ移動は数えない（A と 1 オクターブ上の A' の境目など）。
         wide = []  # (幅, 名前, 最低音, 最高音, 最初の小節, 最後の小節)
+        leaps, moves = [], 0
         for name, first, last in song_spans(ctx.song, ctx.notes.get("bars", 0)):
             midis = [m for _, b, m in line if first <= b <= last]
+            bars = [b for _, b, _ in line if first <= b <= last]
+            moves += max(len(midis) - 1, 0)
+            leaps += [bars[i] for i in range(1, len(midis)) if round(abs(midis[i] - midis[i - 1]), 6) >= MELODY_LEAP]
             span = round(max(midis) - min(midis), 6) if midis else 0  # 小数の移調の浮動小数点誤差を吸収する
             if span > MELODY_SPAN_MAX:
                 wide.append((span, name, min(midis), max(midis), first, last))
@@ -183,12 +180,8 @@ def check_melody_range(ctx):
                         message=f"メロディの音域が{where} {span} 半音（{note_name(lowest)}〜{note_name(highest)}）あり、"
                                 f"{MELODY_SPAN_MAX} 半音（1.5 オクターブ）を超えています{more}",
                         hint="いちばん高い音か低い音のあたりを 1 オクターブ動かして、音域を狭めてください")
-        path = line + line[:1] if ctx.notes.get("loop") else line  # ループでは末尾から先頭への移動も数える
-        leaps = [(b, round(abs(m - prev), 6)) for (_, _, prev), (_, b, m) in pairwise(path)
-                 if round(abs(m - prev), 6) >= MELODY_LEAP]
-        moves = len(path) - 1
         if len(leaps) >= MELODY_LEAP_MIN_COUNT and len(leaps) / moves > MELODY_LEAP_RATIO_MAX:
-            yield Issue(level="warning", check="melody_range", part=part["name"], bars=_bars(b for b, _ in leaps),
+            yield Issue(level="warning", check="melody_range", part=part["name"], bars=_bars(leaps),
                         message=f"1 オクターブ以上の跳躍が {len(leaps)} 回あり、音の移動 {moves} 回の "
                                 f"{round(100 * len(leaps) / moves)}% を占めています",
                         hint="跳躍の先の音を 1 オクターブ動かして、となりの音に近づけてください")
