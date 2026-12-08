@@ -28,6 +28,7 @@ def run(folder, song, *, force=False, mp3=True, log=print):
     (build / "mix.json").write_text(json.dumps({"gain": info["gain"], "seconds": len(master) / SR}, indent=1),
                                     encoding="utf-8")
     written = export.write_outputs(folder, song, master, profile, mp3=mp3, log=log)
+    export.write_stems(folder, song, part_audio, log=log)
     log(f"書き出し: {written['wav']}（{len(master) / SR:.1f}秒, {time.time() - t_all:.1f}s）")
     ctx = CheckContext(song=song, profile=profile, notes=notes_doc, stems=part_audio, master=master, sr=SR)
     issues = run_checks(ctx)

@@ -1,0 +1,198 @@
+"""書き出しの形式（#80）: 用途ごとの OGG・MP3・長尺版、ループのタグ、ステム、片付け。
+
+形式の契約は docs/design/phase2-pipeline.md の「Outputs (#80)」。
+"""
+
+import json
+
+import numpy as np
+import pytest
+import soundfile as sf
+from mutagen.oggvorbis import OggVorbis
+
+from bgm import export, render
+from bgm.paths import SR
+from bgm.profiles import PROFILES
+
+LONG_SECONDS = export.LONG_MINUTES * 60
+
+
+def make_folder(tmp_path, usage, loop=True):
+    folder = tmp_path / "song"
+    folder.mkdir(parents=True)
+    song = {"id": "ex", "usage": usage, "loop": loop, "parts": []}
+    (folder / "song.json").write_text(json.dumps(song), encoding="utf-8")
+    return folder, song
+
+
+def master(seconds=2.0):
+    t = np.arange(int(seconds * SR)) / SR
+    x = (0.3 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+    return np.stack([x, x], axis=1)
+
+
+def write(folder, song, audio, usage=None, **kwargs):
+    log = []
+    written = export.write_outputs(folder, song, audio, PROFILES[usage or song["usage"]], log=log.append, **kwargs)
+    return written, log
+
+
+def no_ffmpeg(monkeypatch, tmp_path):
+    """PATH を ffmpeg の無いフォルダーだけにする。"""
+    empty = tmp_path / "empty_path"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+
+
+def test_game_writes_ogg_with_loop_tags(tmp_path):
+    folder, song = make_folder(tmp_path, "game")
+    audio = master()
+    written, _ = write(folder, song, audio)
+    assert set(written) == {"wav", "ogg"}
+    ogg = folder / "out" / "ex.ogg"
+    assert written["ogg"] == ogg
+    tags = OggVorbis(ogg)
+    assert tags["LOOPSTART"] == ["0"]
+    assert tags["LOOPLENGTH"] == [str(len(audio))]
+    decoded, sr = sf.read(ogg, dtype="float32", always_2d=True)
+    assert sr == SR and decoded.shape == audio.shape
+
+
+def test_ogg_sample_content_is_deterministic(tmp_path):
+    a, song_a = make_folder(tmp_path / "a", "game")
+    b, song_b = make_folder(tmp_path / "b", "game")
+    write(a, song_a, master())
+    write(b, song_b, master())
+    xa = sf.read(a / "out" / "ex.ogg", dtype="float32")[0]
+    xb = sf.read(b / "out" / "ex.ogg", dtype="float32")[0]
+    assert np.array_equal(xa, xb)
+
+
+def test_one_shot_ogg_has_no_loop_tags_and_no_long_version(tmp_path):
+    folder, song = make_folder(tmp_path, "trpg", loop=False)
+    written, log = write(folder, song, master())
+    assert set(written) == {"wav", "ogg", "mp3"}
+    tags = OggVorbis(folder / "out" / "ex.ogg")
+    assert "LOOPSTART" not in tags and "LOOPLENGTH" not in tags
+    assert export.MP3_GAP_NOTE not in log
+
+
+def test_video_writes_mp3_and_long_version_without_ffmpeg(tmp_path, monkeypatch):
+    no_ffmpeg(monkeypatch, tmp_path)
+    folder, song = make_folder(tmp_path, "video")
+    audio = master()
+    written, log = write(folder, song, audio)
+    out = folder / "out"
+    assert written == {"wav": out / "ex.wav", "mp3": out / "ex.mp3",
+                       "long_wav": out / "ex_10min.wav", "long_mp3": out / "ex_10min.mp3"}
+    assert all(p.stat().st_size > 0 for p in written.values())
+    assert sf.info(out / "ex.mp3").samplerate == SR
+    assert export.MP3_GAP_NOTE in log
+
+    long, sr = sf.read(out / "ex_10min.wav", dtype="float32", always_2d=True)
+    assert sr == SR and len(long) >= LONG_SECONDS * SR
+    assert sf.info(out / "ex_10min.mp3").duration >= LONG_SECONDS
+    # 途中はループの繰り返しのまま、最後の数秒だけが小さくなって無音で終わる
+    reps = 100
+    mid = long[reps * len(audio):(reps + 1) * len(audio)]
+    assert np.abs(mid - audio).max() < 1e-4
+    tail = long[-int(export.LONG_FADE_SECONDS * SR):]
+    rms = lambda x: float(np.sqrt(np.mean(x ** 2)))  # noqa: E731
+    quarters = np.array_split(tail, 4)
+    assert rms(quarters[0]) > rms(quarters[1]) > rms(quarters[2]) > rms(quarters[3])
+    assert np.abs(long[-1]).max() < 1e-3
+    assert rms(long[-int(export.LONG_FADE_SECONDS * SR) - SR:-int(export.LONG_FADE_SECONDS * SR)]) == pytest.approx(rms(audio), rel=0.05)
+
+
+def test_long_version_math():
+    audio = master(3.0)
+    long = export.long_version(audio, seconds=10, fade_seconds=1)
+    assert len(long) == 10 * SR
+    assert np.array_equal(long[:len(audio)], audio)
+    assert np.array_equal(long[len(audio):2 * len(audio)], audio)
+    assert np.abs(long[-1]).max() < 1e-20
+    longer = export.long_version(master(12.0), seconds=10, fade_seconds=1)
+    assert len(longer) == 12 * SR
+
+
+def test_no_mp3_flag_skips_mp3_and_removes_old_ones(tmp_path):
+    folder, song = make_folder(tmp_path, "video")
+    write(folder, song, master())
+    written, log = write(folder, song, master(), mp3=False)
+    assert set(written) == {"wav", "long_wav"}
+    out = folder / "out"
+    assert not (out / "ex.mp3").exists() and not (out / "ex_10min.mp3").exists()
+    assert any("ex.mp3" in line and "片付け" in line for line in log)
+
+
+def test_trpg_writes_all_and_game_leftovers_are_removed(tmp_path):
+    folder, song = make_folder(tmp_path, "video")
+    write(folder, song, master())
+    song["usage"] = "game"
+    written, log = write(folder, song, master())
+    out = folder / "out"
+    assert set(written) == {"wav", "ogg"}
+    assert sorted(p.name for p in out.iterdir()) == ["ex.ogg", "ex.wav"]
+    assert any("ex_10min.wav" in line for line in log)
+
+    song["usage"] = "trpg"
+    written, _ = write(folder, song, master())
+    assert set(written) == {"wav", "ogg", "mp3", "long_wav", "long_mp3"}
+
+    song["usage"] = "video"
+    write(folder, song, master())
+    assert not (out / "ex.ogg").exists()
+
+
+def test_history_and_last_song_unchanged(tmp_path):
+    folder, song = make_folder(tmp_path, "game")
+    write(folder, song, master())
+    write(folder, song, master())
+    assert len(list((folder / "history").glob("*.wav"))) == 1
+    assert (folder / "last_song.json").read_text(encoding="utf-8") == (folder / "song.json").read_text(encoding="utf-8")
+    assert not list((folder / "history").glob("*.ogg"))
+
+
+def test_mp3_failure_is_logged_not_raised(tmp_path, monkeypatch):
+    def broken(*args, **kwargs):
+        raise sf.LibsndfileError(0, "MP3 なし")
+    monkeypatch.setattr(export, "_write_chunked", broken)
+    folder, song = make_folder(tmp_path, "video", loop=False)
+    written, log = write(folder, song, master())
+    assert set(written) == {"wav"}
+    assert any("ex.mp3 の書き出しに失敗" in line for line in log)
+
+
+def test_write_stems_lengths_and_stale_parts(tmp_path):
+    folder, _ = make_folder(tmp_path, "game")
+    stems = {"lead": master(1.0) * 0.5, "low": master(1.0) * 0.25}
+    song = {"id": "ex", "parts": [{"name": "lead"}, {"name": "low"}]}
+    written = export.write_stems(folder, song, stems, log=lambda *_: None)
+    assert set(written) == {"lead", "low"}
+    for name, path in written.items():
+        assert path == folder / "out" / "stems" / f"{name}.wav"
+        info = sf.info(path)
+        assert info.frames == len(stems[name]) and info.subtype == "PCM_16" and info.channels == 2
+    log = []
+    export.write_stems(folder, {"id": "ex", "parts": [{"name": "lead"}]}, stems, log=log.append)
+    assert not (folder / "out" / "stems" / "low.wav").exists()
+    assert any("low.wav" in line for line in log)
+
+
+@pytest.mark.slow
+def test_render_game_song_writes_ogg_and_stems(tmp_path):
+    song = {
+        "id": "g", "usage": "game", "tempo": 120, "bars": 2, "loop": True,
+        "parts": [
+            {"name": "lead", "instrument": "square", "humanize": 0, "bars": ["C4:1 E4:1 G4:1 C5:1", "G4:2 E4:2"]},
+            {"name": "low", "instrument": "bass", "humanize": 0, "volume": 0.5, "bars": ["C3:4", "G2:4"]},
+        ],
+    }
+    (tmp_path / "song.json").write_text(json.dumps(song), encoding="utf-8")
+    wav = render.render_song(str(tmp_path), log=lambda *_: None)
+    out = tmp_path / "out"
+    n = sf.info(wav).frames
+    assert OggVorbis(out / "g.ogg")["LOOPLENGTH"] == [str(n)]
+    assert not (out / "g.mp3").exists()
+    for name in ("lead", "low"):
+        assert sf.info(out / "stems" / f"{name}.wav").frames == sf.info(tmp_path / "stems" / f"{name}.wav").frames
