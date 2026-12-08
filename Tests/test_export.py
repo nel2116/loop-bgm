@@ -185,6 +185,37 @@ def test_mp3_failure_is_logged_not_raised(tmp_path, monkeypatch):
     assert any("ex.mp3 の書き出しに失敗" in line for line in log)
 
 
+def test_mp3_short_write_is_logged_and_the_render_goes_on(tmp_path, monkeypatch):
+    """MP3 だけ要求より 1 フレーム少なく書けたことにすると soundfile は AssertionError を出す。ログに出して続け、書きかけを残さない。"""
+    real = sf.SoundFile._array_io
+
+    def short(self, action, array, frames):
+        written = real(self, action, array, frames)
+        return written - 1 if self.format == "MP3" else written
+    monkeypatch.setattr(sf.SoundFile, "_array_io", short)
+    folder, song = make_folder(tmp_path, "video")
+    written, log = write(folder, song, master())
+    out = folder / "out"
+    assert set(written) == {"wav", "long_wav"}
+    assert any("ex.mp3 の書き出しに失敗" in line for line in log)
+    assert any("ex_10min.mp3 の書き出しに失敗" in line for line in log)
+    assert not (out / "ex.mp3").exists() and not (out / "ex_10min.mp3").exists()
+
+
+def test_failed_ogg_tagging_keeps_the_previous_ogg(tmp_path, monkeypatch):
+    """mutagen が無くて新しい OGG にタグを付けられないとき、前回のタグ付き OGG を置き換えず、一時ファイルも残さない。"""
+    folder, song = make_folder(tmp_path, "game")
+    write(folder, song, master())
+    ogg = folder / "out" / "ex.ogg"
+    before = ogg.read_bytes()
+    monkeypatch.setitem(sys.modules, "mutagen", None)
+    with pytest.raises(OSError, match="setup.ps1"):
+        write(folder, song, master(1.0))
+    assert ogg.read_bytes() == before
+    assert OggVorbis(ogg)["LOOPLENGTH"] == [str(len(master()))]
+    assert sorted(p.name for p in (folder / "out").iterdir()) == ["ex.ogg", "ex.wav"]
+
+
 def test_write_stems_lengths_and_stale_parts(tmp_path):
     folder, _ = make_folder(tmp_path, "game")
     stems = {"lead": master(1.0) * 0.5, "low": master(1.0) * 0.25}
@@ -213,8 +244,22 @@ def test_stems_folder_is_rebuilt_every_time(tmp_path):
 
 
 def test_stem_names_follow_part_order_and_case_collisions():
-    files = export._stem_file_names(["lead", ".lead", "Lead", "a/b"])
-    assert files == {"lead": "lead.wav", ".lead": "lead_2.wav", "Lead": "Lead_3.wav", "a/b": "a_b.wav"}
+    files = export._stem_file_names(["lead", ".lead", "Lead", "a/b", "メロ", "ベース"])
+    assert files == {"lead": "lead.wav", ".lead": "lead_2.wav", "Lead": "lead_3.wav", "a/b": "a_b.wav",
+                     "メロ": "__.wav", "ベース": "___.wav"}
+
+
+def test_stem_names_cannot_look_like_windows_short_names(tmp_path):
+    """8.3 短縮名（LONGPA~1）に見える名前を作らない。~ と . は残らず、別のパートのステムを上書きしない。"""
+    assert export._stem_file_names(["longpartname", ".LONGPA~1"]) == {"longpartname": "longpartname.wav", ".LONGPA~1": "longpa_1.wav"}
+    assert all(set(export._stem_base(n)) <= set("abcdefghijklmnopqrstuvwxyz0123456789_-") for n in ["A~1.b", "..x y", "~", "é"])
+    folder, _ = make_folder(tmp_path, "game")
+    song = {"id": "ex", "parts": [{"name": "longpartname"}, {"name": ".LONGPA~1"}]}
+    stems = {"longpartname": master(0.5) * 0.5, ".LONGPA~1": master(0.25) * 0.25}
+    written = export.write_stems(folder, song, stems, log=lambda *_: None)
+    assert sorted(p.name for p in (folder / "out" / "stems").iterdir()) == ["longpa_1.wav", "longpartname.wav"]
+    for name, path in written.items():
+        assert sf.info(path).frames == len(stems[name])
 
 
 def test_write_stems_scales_all_parts_together_when_a_stem_is_too_loud(tmp_path):
@@ -260,8 +305,8 @@ def test_missing_mutagen_names_setup(tmp_path, monkeypatch):
 
 
 def test_stem_names_avoid_windows_reserved_names():
-    names = [".NUL", "con", "Com1.x", "console", ".COM¹", "lpt³"]
-    assert [export._stem_base(n) for n in names] == ["_NUL", "_con", "_Com1.x", "console", "_COM¹", "_lpt³"]
+    names = [".NUL", "con", "Com1.x", "console", ".COM¹", "lpt³", "AUX"]
+    assert [export._stem_base(n) for n in names] == ["_nul", "_con", "com1_x", "console", "com_", "lpt_", "_aux"]
 
 
 def test_stem_names_stay_inside_out_stems(tmp_path):

@@ -23,7 +23,7 @@ LONG_FADE_SECONDS = 8   # 長尺版の最後のフェードアウト（秒）
 STEM_PEAK = 0.999       # 書き出すステムのピークの上限（PCM_16 で切れないように）
 MP3_LEVEL = 0.45        # libsndfile の MP3 圧縮レベル（固定ビットレートで約 190 kbps）
 CHUNK = 8192            # 圧縮形式を書くときの 1 回のフレーム数。一度に書くと libsndfile の Vorbis がスタックを溢れさせる
-WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"{p}{d}" for p in ("COM", "LPT") for d in "123456789¹²³")}
+WINDOWS_RESERVED = {"con", "prn", "aux", "nul", *(f"{p}{d}" for p in ("com", "lpt") for d in "123456789")}
 MP3_GAP_NOTE = "  MP3 は先頭に無音が入るため、プレイヤーによってはつなぎ目が少し途切れます（ループには OGG か WAV を使ってください）"
 
 
@@ -106,10 +106,13 @@ def _remove(paths, message, log):
 
 
 def _write_mp3(path, chunks, log):
-    """MP3 を soundfile で書く。書けなければ（MP3 に対応しない libsndfile、開けないファイル）ログに出して False。"""
+    """MP3 を soundfile で書く。書けなければ（MP3 に対応しない libsndfile、開けないファイル）ログに出して False。
+
+    soundfile は書けたフレーム数が要求より少ないと（エラーコードなしで）AssertionError を出すので、それも失敗として扱う。
+    """
     try:
         _write_chunked(path, chunks, format="MP3", subtype="MPEG_LAYER_III", compression_level=MP3_LEVEL, bitrate_mode="CONSTANT")
-    except (OSError, ValueError, TypeError) as e:
+    except (OSError, ValueError, TypeError, AssertionError) as e:
         log(f"  {path.name} の書き出しに失敗しました（soundfile の MP3 対応とファイルの状態を確かめてください）: {e}")
         try:
             path.unlink(missing_ok=True)
@@ -120,19 +123,34 @@ def _write_mp3(path, chunks, log):
 
 
 def _write_ogg(path, master, loop):
-    """OGG Vorbis を書き、ループする曲には LOOPSTART=0 と LOOPLENGTH=<サンプル数> のタグを付ける。"""
-    _write_chunked(path, _chunks(master), format="OGG", subtype="VORBIS")
-    if not loop:
-        return
+    """OGG Vorbis を書き、ループする曲には LOOPSTART=0 と LOOPLENGTH=<サンプル数> のタグを付ける。
+
+    out/ の一時ファイルに書いてタグまで付けてから置き換えるので、途中で失敗しても前回の OGG は残る。
+    """
+    tmp = path.with_name(f"{path.stem}.tmp.ogg")
+    try:
+        _write_chunked(tmp, _chunks(master), format="OGG", subtype="VORBIS")
+        if loop:
+            _tag_ogg_loop(tmp, path, len(master))
+        try:
+            os.replace(tmp, path)
+        except OSError as e:
+            raise OSError(f"{path} を書き出せませんでした（ほかのソフトで開いていないか確かめてください）: {e}") from e
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _tag_ogg_loop(tmp, path, length):
+    """一時ファイル tmp にループのタグを付ける。エラーには置き換え先の path を出す。"""
     try:
         from mutagen import MutagenError
         from mutagen.oggvorbis import OggVorbis
     except ImportError as e:
         raise OSError("OGG のループ情報を書く mutagen が入っていません。./setup.ps1 をもう一度実行してください") from e
     try:
-        tags = OggVorbis(path)
+        tags = OggVorbis(tmp)
         tags["LOOPSTART"] = "0"
-        tags["LOOPLENGTH"] = str(len(master))
+        tags["LOOPLENGTH"] = str(length)
         tags.save()
     except MutagenError as e:
         raise OSError(f"{path} にループ情報を書けませんでした: {e}") from e
@@ -196,25 +214,26 @@ def write_outputs(folder, song, master, profile, *, mp3=True, log=print):
 
 
 def _stem_base(name):
-    """パート名 → out/stems/ のファイル名の元（拡張子なし）。
+    """パート名 → out/stems/ のファイル名の元（拡張子なし、小文字）。
 
-    フォルダーの区切りなどファイル名に使えない文字は _ にし、Windows の予約名（NUL、COM¹ など）には先頭に _ を付ける。
+    先頭の . を除き、英数字・_・- 以外（フォルダーの区切り、~、.、日本語など）を _ にして小文字にする。~ も . も残らないので、
+    Windows の 8.3 短縮名（LONGPA~1 など）と同じ名前にはならない。Windows の予約名（nul、com1 など）には先頭に _ を付ける。
     """
-    base = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name).strip(" .") or "_"
-    if base.split(".")[0].strip(" ").upper() in WINDOWS_RESERVED:
+    base = re.sub(r"[^A-Za-z0-9_-]", "_", name.lstrip(".")).lower() or "_"
+    if base in WINDOWS_RESERVED:
         base = f"_{base}"
     return base
 
 
 def _stem_file_names(names):
-    """パート名 → out/stems/ のファイル名。パートの並び順で決め、大文字・小文字を無視して重なれば _2 などを付ける。"""
+    """パート名 → out/stems/ のファイル名。パートの並び順で決め、重なれば _2 などを付ける。"""
     files, used = {}, set()
     for name in names:
         base = _stem_base(name)
         stem, i = base, 2
-        while f"{stem}.wav".lower() in used:
+        while stem in used:
             stem, i = f"{base}_{i}", i + 1
-        used.add(f"{stem}.wav".lower())
+        used.add(stem)
         files[name] = f"{stem}.wav"
     return files
 
