@@ -102,14 +102,21 @@ def _bars(values):
     return tuple(sorted(set(values)))
 
 
-def _octave_hint(midis, low, high, octave, allowed=None):
+def _octave_hint(midis, low, high, octave, allowed=None, transpose=0):
     """その楽器で鳴らす音すべて（範囲内の音も）を範囲に入れる octave の値。今の octave に足して書く。
 
-    1 オクターブ単位で動かしても収まらないとき、または結果が allowed (min, max) の外になるときは文で返す。
+    1 オクターブ単位で動かしても収まらないとき、または allowed (min, max) が与えられ（度数のメロディ）、
+    結果の octave がその外になるか移調前の音（実音 - transpose）が MIDI 0〜127 を外れるときは文で返す。
     """
     lowest, highest = min(midis), max(midis)
-    shifts = [s for s in range(math.ceil((low - lowest) / 12), math.floor((high - highest) / 12) + 1)
-              if allowed is None or allowed[0] <= octave + s <= allowed[1]]
+
+    def accepted(shift):
+        if allowed is None:
+            return True
+        return (allowed[0] <= octave + shift <= allowed[1]
+                and 0 <= lowest - transpose + 12 * shift and highest - transpose + 12 * shift <= 127)
+
+    shifts = [s for s in range(math.ceil((low - lowest) / 12), math.floor((high - highest) / 12) + 1) if accepted(s)]
     if shifts:
         shift = min(shifts, key=abs)
         return f'"octave": {octave + shift}'
@@ -143,7 +150,8 @@ def check_range(ctx):
                            f"（{', '.join(note_name(m) for m in midis)}。鳴らせるのは {note_name(low)}〜{note_name(high)}）")
             played = [e["midi"] for e in pitched_events(part) if e.get("instrument") == inst]
             allowed = DEGREE_OCTAVE_RANGE if "phrases" in spec else None
-            hints.append(_octave_hint(played, low, high, octave, allowed))
+            transpose = spec.get("transpose", 0) if _number(spec.get("transpose", 0)) else 0
+            hints.append(_octave_hint(played, low, high, octave, allowed, transpose))
             bars.extend(b for b, _ in found)
         yield Issue(level="error", check="range", part=part["name"], bars=_bars(bars),
                     message="、".join(phrases), hint=" / ".join(dict.fromkeys(hints)))

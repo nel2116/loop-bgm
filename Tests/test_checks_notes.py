@@ -109,6 +109,14 @@ def test_hint_does_not_suggest_an_octave_degree_melodies_reject():
     assert next(iter(check_range(ctx))).hint == '"octave": 1'
 
 
+def test_hint_does_not_suggest_an_octave_that_pushes_the_degree_pitch_below_midi_0():
+    # 度数のメロディで transpose: 97。実音 97 はフルートの上限 C7 (96) を超えるが、octave: -1 では移調前の音が -12 になり通らない。
+    events = [event(1, 0.0, 97, "flute")]
+    ctx = context(part("melody", events, instrument="flute"),
+                  song_parts=[{"name": "melody", "transpose": 97, "phrases": {"A": "1,,,,,"}}])
+    assert "octave" not in next(iter(check_range(ctx))).hint
+
+
 def test_hint_keeps_a_fractional_octave():
     # 絶対音のフルートで octave: 1.5 のとき実音は 78 と 108。両方収めるには 0.5（-1 ではない）。
     events = [event(1, 0.0, 78, "flute"), event(2, 0.0, 108, "flute")]
