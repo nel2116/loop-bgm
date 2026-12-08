@@ -1,6 +1,6 @@
 # Design: Phase 2 render pipeline contracts
 
-<!-- last-reviewed: 2026-11-13 -->
+<!-- last-reviewed: 2026-12-08 -->
 
 - Status: Implemented (#75)
 - Decided: 2026/11/14, by the batch coordinator with the user (`usage` required, free-text scene descriptions moved to `scene`)
@@ -231,3 +231,12 @@ The mix and master stages are the old code moved verbatim (same float32 operatio
 - Wave 2 file ownership: mix → `bgm/mix.py`; output → `bgm/export.py`; note checks → `bgm/checks/notes.py`; audio checks → `bgm/checks/audio.py`; each with its own test file. `bgm/pipeline.py`, `bgm/checks/__init__.py`, `bgm/report.py`, `bgm/notes.py`, `bgm/profiles.py` and `bgm/loudness.py` are shared contracts: change them only by updating this record first.
 - `--parts`/`--bars`/`--seam` (spec 5.6) will be options of `pipeline.run` that filter stems or slice the master before the write stage; not part of #75.
 - Moving the master breaks any local script that reads `songs/<id>/<id>.wav`; the repository's users are updated in #75.
+
+## Outputs (#80)
+
+- `export.write_outputs` always writes `out/<id>.wav`; `profile.outputs` adds `"ogg"` (`out/<id>.ogg`, Vorbis), `"mp3"` (`out/<id>.mp3`) and `"long"` (`out/<id>_10min.wav`, plus `_10min.mp3` when MP3 is made). `mp3=False` (`--no-mp3`) drops both MP3s. The returned keys are `wav`, `ogg`, `mp3`, `long_wav`, `long_mp3`.
+- All formats are written with soundfile (libsndfile, MP3 at about 192 kbps CBR); ffmpeg is no longer called. OGG and MP3 are written in 8192-frame chunks: one large write makes libsndfile's Vorbis encoder overflow the stack on Windows. A failed MP3 write is logged, not raised.
+- Loop songs get `LOOPSTART=0` and `LOOPLENGTH=<master samples>` Vorbis comments (mutagen) and the long version; one-shot songs get neither. Loop songs log one line that MP3 adds leading silence.
+- Long version: the master tiled to 10 minutes (`export.LONG_MINUTES`, a constant until a later issue adds an option; a longer master keeps its length), the last 8 s faded out with a cos² curve.
+- A managed file (OGG, MP3, long WAV/MP3) not written by this render is deleted, with one log line naming it, so changing `usage` or using `--no-mp3` leaves no stale outputs.
+- Stems: `pipeline.run` calls `export.write_stems(folder, song, part_audio, log)` for every usage, writing `out/stems/<part>.wav` (PCM_16, before volume/pan, same length as the stem). When any stem peaks above 1.0, all stems are attenuated by the same factor (logged) so PCM_16 does not clip and the balance between parts is kept. Stems of parts no longer in the song are deleted.

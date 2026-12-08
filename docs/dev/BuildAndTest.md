@@ -1,6 +1,6 @@
 # Setup, tests and CI
 
-<!-- last-reviewed: 2026-11-14 -->
+<!-- last-reviewed: 2026-12-08 -->
 
 ## Setup
 
@@ -18,7 +18,7 @@
 .venv/Scripts/python -m bgm render <song> --no-mp3   # songs/<song>/song.json, or a path to a folder or song.json
 ```
 
-Output: `songs/<song>/out/<song>.wav` (loop, 44.1 kHz/16 bit) and `out/report.json` (checks and metrics), `build/notes.json` (the compiled notes), per-part stems in `stems/` with a hash cache (unchanged parts are reused), the previous render in `history/`. MP3 (`out/<song>.mp3`) needs `ffmpeg` on `PATH`. `song.json` must name a `usage` (`video`, `game` or `trpg`). The render prints a seam check line (`つなぎ目 OK` or `注意: ...`).
+Output: `songs/<song>/out/<song>.wav` (loop, 44.1 kHz/16 bit) and `out/report.json` (checks and metrics), `build/notes.json` (the compiled notes), per-part stems in `stems/` with a hash cache (unchanged parts are reused), the previous render in `history/`. Depending on `usage`, also `out/<song>.ogg` (loop tags), `out/<song>.mp3` and a 10-minute version `out/<song>_10min.wav`/`.mp3`, and always the stems in `out/stems/` (`docs/design/phase2-pipeline.md`, "Outputs (#80)"). No `ffmpeg` is needed. `song.json` must name a `usage` (`video`, `game` or `trpg`). The render prints a seam check line (`つなぎ目 OK` or `注意: ...`).
 
 ## Local listening
 

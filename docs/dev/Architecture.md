@@ -1,12 +1,12 @@
 # Architecture
 
-<!-- last-reviewed: 2026-11-13 -->
+<!-- last-reviewed: 2026-12-08 -->
 
 The target design is `docs/spec.md` sections 2-9. This file describes what the code does **now**.
 
 ## Data flow
 
-`songs/<id>/song.json` → `render.load_song` (defaults, validation, structured-song compilation) → per part: `parse_note_bars` / `parse_drum_bars` (events in quarter-note beats) → `render_part` (instrument voices placed at sample positions, swing, humanize, reverb send) → `fold_loop` (everything ringing past the loop end is added back onto the start, so the file loops without a seam) → mix (volume, pan, peak normalize to -1 dBFS) → `out/<id>.wav` (+ MP3 via ffmpeg) → checks (jump and level difference at the seam) → `out/report.json`. The stages after loading are in `bgm/pipeline.py` (see "Render pipeline" below).
+`songs/<id>/song.json` → `render.load_song` (defaults, validation, structured-song compilation) → per part: `parse_note_bars` / `parse_drum_bars` (events in quarter-note beats) → `render_part` (instrument voices placed at sample positions, swing, humanize, reverb send) → `fold_loop` (everything ringing past the loop end is added back onto the start, so the file loops without a seam) → mix (volume, pan, peak normalize to -1 dBFS) → `out/<id>.wav` (+ OGG, MP3, long version by usage, and `out/stems/`; all via soundfile) → checks (jump and level difference at the seam) → `out/report.json`. The stages after loading are in `bgm/pipeline.py` (see "Render pipeline" below).
 
 Both render and listen use `load_song`. Every part, used phrase and used harmony bar is validated before sample access, output creation or cache lookup. Structured songs derive total bars and beats per bar from `structure`; matching explicit legacy timing fields are accepted, conflicting fields fail. No structural fields means the unchanged legacy path, including optional uninterpreted `key`.
 

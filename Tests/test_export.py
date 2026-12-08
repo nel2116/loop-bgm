@@ -179,6 +179,18 @@ def test_write_stems_lengths_and_stale_parts(tmp_path):
     assert any("low.wav" in line for line in log)
 
 
+def test_write_stems_scales_all_parts_together_when_a_stem_is_too_loud(tmp_path):
+    folder, _ = make_folder(tmp_path, "game")
+    stems = {"loud": master(1.0) * 4.0, "soft": master(1.0)}  # ピーク 1.2 と 0.3
+    log = []
+    written = export.write_stems(folder, {"id": "ex", "parts": [{"name": "loud"}, {"name": "soft"}]}, stems, log=log.append)
+    loud = sf.read(written["loud"], dtype="float32")[0]
+    soft = sf.read(written["soft"], dtype="float32")[0]
+    assert np.abs(loud).max() < 1.0 and np.abs(loud).max() > 0.99
+    assert np.abs(loud).max() / np.abs(soft).max() == pytest.approx(4.0, rel=1e-3)
+    assert any("下げて" in line for line in log)
+
+
 @pytest.mark.slow
 def test_render_game_song_writes_ogg_and_stems(tmp_path):
     song = {

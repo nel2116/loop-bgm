@@ -17,6 +17,7 @@ from .paths import SR
 HISTORY_KEEP = 10
 LONG_MINUTES = 10       # 長尺版の長さ（分）。利用者が選ぶオプションは後の issue
 LONG_FADE_SECONDS = 8   # 長尺版の最後のフェードアウト（秒）
+STEM_PEAK = 0.999       # 書き出すステムのピークの上限（PCM_16 で切れないように）
 MP3_LEVEL = 0.45        # libsndfile の MP3 圧縮レベル（固定ビットレートで約 190 kbps）
 CHUNK = 8192            # 圧縮形式を書くときの 1 回のフレーム数。一度に書くと libsndfile の Vorbis がスタックを溢れさせる
 MP3_GAP_NOTE = "  MP3 は先頭に無音が入るため、プレイヤーによってはつなぎ目が少し途切れます（ループには OGG か WAV を使ってください）"
@@ -145,17 +146,20 @@ def write_outputs(folder, song, master, profile, *, mp3=True, log=print):
 def write_stems(folder, song, stems, *, log=print):
     """パートごとの音（音量と定位を掛ける前）を out/stems/<part>.wav（PCM_16）に書き、{part: Path} を返す。
 
-    いまの曲に無いパートの古いステムは消す。ステムは正規化しないので、1 を超える音は PCM_16 では切れる。
+    いまの曲に無いパートの古いステムは消す。どれかのステムのピークが 1 を超えるときは、PCM_16 で切れないよう
+    全パートに同じ減衰を掛ける（パート間の音量の比は変えない）。
     """
     folder_out = folder / "out" / "stems"
     folder_out.mkdir(parents=True, exist_ok=True)
+    names = [p["name"] for p in song["parts"] if p["name"] in stems]
+    peak = max((float(np.abs(stems[n]).max()) for n in names if len(stems[n])), default=0.0)
+    gain = np.float32(STEM_PEAK / peak) if peak > STEM_PEAK else np.float32(1.0)
+    if gain < 1:
+        log(f"  ステムのピークが {peak:.2f} なので、全パートを同じだけ {20 * np.log10(gain):.1f} dB 下げて書き出します")
     written = {}
-    for part in song["parts"]:
-        name = part["name"]
-        if name not in stems:
-            continue
+    for name in names:
         path = folder_out / f"{name}.wav"
-        sf.write(path, stems[name], SR, subtype="PCM_16")
+        sf.write(path, stems[name] * gain, SR, subtype="PCM_16")
         written[name] = path
     stale = sorted(p for p in folder_out.glob("*.wav") if p not in written.values())
     for p in stale:
