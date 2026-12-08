@@ -43,6 +43,7 @@ Remote access and the full listening UI are separate tasks.
 | `.venv/Scripts/python -m ruff check .` | lint | seconds |
 
 - Engine tests are `Tests/test_*.py`. They must not need downloaded samples: use the synth instruments (`bass`, `pad`, `square`, ...) and synth drums (`kick`, `snare`, `hat`, ...). A test that needs samples is marked `@pytest.mark.samples` and is skipped in CI.
+- `Tests/conftest.py` sets `LOOPBGM_LONG_SECONDS=6` so that rendering a `video`/`trpg` song in a test writes a 6-second long version instead of 10 minutes (child processes inherit it). Only the `slow` test in `Tests/test_export.py` checks the real length.
 - `Tests/` is one folder for everything: on Windows `tests/` and `Tests/` are the same folder.
 
 ## Phase 1 audio regression

@@ -6,6 +6,7 @@ history/ と last_song.json は曲フォルダーに置いたまま。
 """
 
 import json
+import os
 import re
 import shutil
 import time
@@ -18,12 +19,13 @@ from .paths import SR
 
 HISTORY_KEEP = 10
 LONG_MINUTES = 10       # 長尺版の長さ（分）。利用者が選ぶオプションは後の issue
-LONG_SECONDS = LONG_MINUTES * 60  # 長尺版の実際の長さ（秒）。ファイル名は LONG_MINUTES から作る
+# 長尺版の実際の長さ（秒）。ファイル名は LONG_MINUTES から作る。LOOPBGM_LONG_SECONDS はテストが短くするためのもの
+LONG_SECONDS = float(os.environ.get("LOOPBGM_LONG_SECONDS") or LONG_MINUTES * 60)
 LONG_FADE_SECONDS = 8   # 長尺版の最後のフェードアウト（秒）
 STEM_PEAK = 0.999       # 書き出すステムのピークの上限（PCM_16 で切れないように）
 MP3_LEVEL = 0.45        # libsndfile の MP3 圧縮レベル（固定ビットレートで約 190 kbps）
 CHUNK = 8192            # 圧縮形式を書くときの 1 回のフレーム数。一度に書くと libsndfile の Vorbis がスタックを溢れさせる
-WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"{p}{d}" for p in ("COM", "LPT") for d in "123456789¹²³")}
 MP3_GAP_NOTE = "  MP3 は先頭に無音が入るため、プレイヤーによってはつなぎ目が少し途切れます（ループには OGG か WAV を使ってください）"
 
 
@@ -195,11 +197,13 @@ def write_outputs(folder, song, master, profile, *, mp3=True, log=print):
     return written
 
 
-def _stem_file_names(names, taken):
+def _stem_file_names(names, taken=(), folder=None, managed=()):
     """パート名 → out/stems/ のファイル名。
 
     フォルダーの区切りなどファイル名に使えない文字は _ にし、Windows の予約名（NUL など）には先頭に _ を付ける。
     ほかのパートや taken（利用者が置いたファイルの小文字の名前）と大文字・小文字を無視して重なれば番号を付ける。
+    folder を渡すと、managed（前回書いた小文字の名前）に無いのに folder で開けてしまう名前（Windows の 8.3 形式の
+    短縮名など）も避ける。
     """
     files, used = {}, set(taken)
     for name in names:
@@ -207,7 +211,8 @@ def _stem_file_names(names, taken):
         if base.split(".")[0].strip(" ").upper() in WINDOWS_RESERVED:
             base = f"_{base}"
         stem, i = base, 2
-        while f"{stem}.wav".lower() in used:
+        while f"{stem}.wav".lower() in used or (
+                folder is not None and f"{stem}.wav".lower() not in managed and (folder / f"{stem}.wav").exists()):
             stem, i = f"{base}_{i}", i + 1
         used.add(f"{stem}.wav".lower())
         files[name] = f"{stem}.wav"
@@ -232,7 +237,10 @@ def write_stems(folder, song, stems, *, log=print):
     managed = {f.lower() for f in previous}
     taken = {p.name.lower() for p in folder_out.iterdir() if p.name.lower() not in managed}
     names = [p["name"] for p in song["parts"] if p["name"] in stems]
-    files = _stem_file_names(names, taken)
+    files = _stem_file_names(names, taken, folder_out, managed)
+    record.parent.mkdir(exist_ok=True)
+    # 書き始める前に記録しておく（途中で失敗しても、次回これらを自分の書き出しとして扱える）
+    _save_stem_record(record, set(previous) | set(files.values()))
     peak = max((float(np.abs(stems[n]).max()) for n in names if len(stems[n])), default=0.0)
     gain = np.float32(STEM_PEAK / peak) if peak > STEM_PEAK else np.float32(1.0)
     if gain < 1:
@@ -246,7 +254,9 @@ def write_stems(folder, song, stems, *, log=print):
     keep_lower = {f.lower() for f in keep}
     stale = [folder_out / f for f in previous if f.lower() not in keep_lower and (folder_out / f).is_file()]
     failed = _remove(stale, "いまの曲に無いパートのステムを片付けました", log)
-    record.parent.mkdir(exist_ok=True)
-    files_kept = sorted(keep | {p.name for p in failed})
-    record.write_text(json.dumps({"files": files_kept}, ensure_ascii=False, indent=1), encoding="utf-8")
+    _save_stem_record(record, keep | {p.name for p in failed})
     return written
+
+
+def _save_stem_record(record, files):
+    record.write_text(json.dumps({"files": sorted(files)}, ensure_ascii=False, indent=1), encoding="utf-8")

@@ -22,10 +22,12 @@ LONG_SECONDS = export.LONG_MINUTES * 60
 
 @pytest.fixture(autouse=True)
 def short_long_version(request, monkeypatch):
-    """高速テストでは長尺版を 6 秒（フェード 1 秒）にする。実尺は slow のテストだけで確かめる。"""
+    """高速テストでは長尺版を 6 秒（conftest.py）、フェードを 1 秒にする。slow のテストでは実尺に戻す。"""
     if request.node.get_closest_marker("slow") is None:
         monkeypatch.setattr(export, "LONG_SECONDS", 6)
         monkeypatch.setattr(export, "LONG_FADE_SECONDS", 1)
+    else:
+        monkeypatch.setattr(export, "LONG_SECONDS", LONG_SECONDS)
 
 
 def make_folder(tmp_path, usage, loop=True):
@@ -265,8 +267,37 @@ def test_renaming_a_part_by_case_keeps_its_stem(tmp_path):
 
 
 def test_stem_names_avoid_windows_reserved_names():
-    files = export._stem_file_names([".NUL", "con", "Com1.x", "console"], set())
-    assert files == {".NUL": "_NUL.wav", "con": "_con.wav", "Com1.x": "_Com1.x.wav", "console": "console.wav"}
+    files = export._stem_file_names([".NUL", "con", "Com1.x", "console", ".COM¹", "lpt³"], set())
+    assert files == {".NUL": "_NUL.wav", "con": "_con.wav", "Com1.x": "_Com1.x.wav", "console": "console.wav",
+                     ".COM¹": "_COM¹.wav", "lpt³": "_lpt³.wav"}
+
+
+def test_stem_names_avoid_names_that_open_a_users_file(tmp_path, monkeypatch):
+    """Windows の 8.3 形式の短縮名（REFEREN~1.WAV）のように、一覧に無い名前で利用者のファイルが開ける場合。"""
+    real_exists = type(tmp_path).exists
+    monkeypatch.setattr(type(tmp_path), "exists",
+                        lambda self, *a, **k: self.name.lower() == "referen~1.wav" or real_exists(self, *a, **k))
+    files = export._stem_file_names(["REFEREN~1"], set(), tmp_path, set())
+    assert files == {"REFEREN~1": "REFEREN~1_2.wav"}
+    assert export._stem_file_names(["REFEREN~1"], set(), tmp_path, {"referen~1.wav"}) == {"REFEREN~1": "REFEREN~1.wav"}
+
+
+def test_stems_written_before_a_failure_are_still_ours(tmp_path, monkeypatch):
+    folder, _ = make_folder(tmp_path, "game")
+    song = {"id": "ex", "parts": [{"name": "lead"}, {"name": "low"}]}
+    stems = {"lead": master(0.5), "low": master(0.5)}
+    real_write = export._write_chunked
+    def full_disk(path, *args, **kwargs):
+        if path.name == "low.wav":
+            raise OSError("ディスクがいっぱい")
+        return real_write(path, *args, **kwargs)
+    monkeypatch.setattr(export, "_write_chunked", full_disk)
+    with pytest.raises(OSError):
+        export.write_stems(folder, song, stems, log=lambda *_: None)
+    monkeypatch.undo()
+    written = export.write_stems(folder, song, stems, log=lambda *_: None)
+    assert written["lead"].name == "lead.wav"
+    assert sorted(p.name for p in (folder / "out" / "stems").iterdir()) == ["lead.wav", "low.wav"]
 
 
 def test_stem_that_could_not_be_removed_is_retried(tmp_path, monkeypatch):
