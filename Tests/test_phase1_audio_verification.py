@@ -34,6 +34,10 @@ def legacy_pair(tmp_path):
             mix += x * gains
         target = 10 ** (-1 / 20) * 10 ** (-2 / 20)
         mix *= np.float32(target / np.abs(mix).max())
+        if i:
+            # #79 からは、いまの mix・master 段階の結果が新しい master になる。
+            stems = {p["name"]: sf.read(folder / "stems" / f"{p['name']}.wav", dtype="float32")[0] for p in fixture["parts"]}
+            mix = verification._current_pcm_mix(stems, fixture)[0]
         # 旧コードは曲フォルダーに、#75 以降は out/ に master を書く。
         (folder / "out").mkdir()
         sf.write((folder / "out" if i else folder) / "legacy_synth.wav", mix, SR, subtype="PCM_16")
