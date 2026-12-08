@@ -5,12 +5,10 @@ WAV はいつも作り、OGG・MP3・長尺版は用途（profile.outputs）で�
 history/ と last_song.json は曲フォルダーに置いたまま。
 """
 
-import json
 import os
 import re
 import shutil
 import time
-from pathlib import Path
 
 import numpy as np
 import soundfile as sf
@@ -208,79 +206,43 @@ def _stem_base(name):
     return base
 
 
-def _same_as_any(path, others):
-    """path が others のどれかと同じファイルか。大文字・小文字や 8.3 形式の短縮名の違いはファイルシステムに判断させる。"""
-    for other in others:
-        try:
-            if os.path.samefile(path, other):
-                return True
-        except OSError:
-            pass
-    return False
-
-
-def _pick_stem_path(folder, base, used, recorded, written):
-    """base.wav（重なれば base_2.wav ...）のうち、使えるパスを返す。
-
-    使えないのは、小文字にした名前が used（このレンダーのほかのステムと、記録に無い利用者のファイル）にあるもの、
-    または既にあるファイルを開いてしまうもので、そのファイルが前回の記録（recorded）に無いか、このレンダーで
-    書いたステム（written）であるもの（8.3 形式の短縮名などで別の名前から同じファイルに届く場合）。
-    """
-    stem, i = base, 2
-    while True:
-        path = folder / f"{stem}.wav"
-        if path.name.lower() not in used and (
-                not path.exists() or (_same_as_any(path, recorded) and not _same_as_any(path, written))):
-            return path
-        stem, i = f"{base}_{i}", i + 1
-
-
-def _save_stem_record(record, files):
-    """記録を一時ファイルに書いてから置き換える（途中で止まっても前の記録が残る）。"""
-    tmp = record.with_name(record.name + ".tmp")
-    tmp.write_text(json.dumps({"files": sorted(files)}, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(tmp, record)
+def _stem_file_names(names):
+    """パート名 → out/stems/ のファイル名。パートの並び順で決め、大文字・小文字を無視して重なれば _2 などを付ける。"""
+    files, used = {}, set()
+    for name in names:
+        base = _stem_base(name)
+        stem, i = base, 2
+        while f"{stem}.wav".lower() in used:
+            stem, i = f"{base}_{i}", i + 1
+        used.add(f"{stem}.wav".lower())
+        files[name] = f"{stem}.wav"
+    return files
 
 
 def write_stems(folder, song, stems, *, log=print):
     """パートごとの音（音量と定位を掛ける前）を out/stems/<part>.wav（PCM_16）に書き、{part: Path} を返す。
 
+    out/stems/ はレンダーが持つフォルダーで、書き出すたびにフォルダーごと消してから今の曲のステムを書き直す
+    （利用者のファイルを置く場所ではない）。
     どれかのステムのピークが 1 を超えるときは、PCM_16 で切れないよう全パートに同じ減衰を掛ける（パート間の比は変えない）。
-    このレンダーが書いたステムは build/stems_export.json に記録し、記録にあるもののうち、いまの曲に無いものだけを消す。
-    利用者が置いたファイルには触らず、名前が重なればステムのほうを別名にする。消せなかったステムは記録に残し、次回また消す。
     """
     folder_out = folder / "out" / "stems"
+    if folder_out.is_dir():
+        try:
+            shutil.rmtree(folder_out)
+        except OSError as e:
+            raise OSError(f"{folder_out} を作り直せませんでした（ほかのソフトで開いていないか確かめてください）: {e}") from e
     folder_out.mkdir(parents=True, exist_ok=True)
-    record = folder / "build" / "stems_export.json"
-    record.parent.mkdir(exist_ok=True)
-    try:
-        previous = json.loads(record.read_text(encoding="utf-8"))["files"]
-    except (OSError, ValueError, KeyError, TypeError):
-        previous = []
-    recorded_names = {f for f in previous if isinstance(f, str) and Path(f).name == f}
-    recorded = [folder_out / f for f in sorted(recorded_names) if (folder_out / f).is_file()]
-    used = {p.name.lower() for p in folder_out.iterdir() if not _same_as_any(p, recorded)}
+    (folder / "build" / "stems_export.json").unlink(missing_ok=True)  # 以前の版が使っていた記録
     names = [p["name"] for p in song["parts"] if p["name"] in stems]
+    files = _stem_file_names(names)
     peak = max((float(np.abs(stems[n]).max()) for n in names if len(stems[n])), default=0.0)
     gain = np.float32(STEM_PEAK / peak) if peak > STEM_PEAK else np.float32(1.0)
     if gain < 1:
         log(f"  ステムのピークが {peak:.2f} なので、全パートを同じだけ {20 * np.log10(gain):.1f} dB 下げて書き出します")
     written = {}
     for name in names:
-        path = _pick_stem_path(folder_out, _stem_base(name), used, recorded, written.values())
-        used.add(path.name.lower())
-        # 書く直前に記録する（途中で失敗しても、書きかけのファイルを次回自分のものとして扱える）
-        recorded_names.add(path.name)
-        _save_stem_record(record, recorded_names)
-        try:
-            _write_chunked(path, _chunks(stems[name] * gain), format="WAV", subtype="PCM_16")
-        except OSError:
-            if not path.exists():
-                recorded_names.discard(path.name)
-                _save_stem_record(record, recorded_names)
-            raise
+        path = folder_out / files[name]
+        _write_chunked(path, _chunks(stems[name] * gain), format="WAV", subtype="PCM_16")
         written[name] = path
-    stale = [p for p in recorded if not _same_as_any(p, written.values())]
-    failed = _remove(stale, "いまの曲に無いパートのステムを片付けました", log)
-    _save_stem_record(record, {p.name for p in written.values()} | {p.name for p in failed})
     return written

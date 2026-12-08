@@ -195,10 +195,26 @@ def test_write_stems_lengths_and_stale_parts(tmp_path):
         assert path == folder / "out" / "stems" / f"{name}.wav"
         info = sf.info(path)
         assert info.frames == len(stems[name]) and info.subtype == "PCM_16" and info.channels == 2
-    log = []
-    export.write_stems(folder, {"id": "ex", "parts": [{"name": "lead"}]}, stems, log=log.append)
-    assert not (folder / "out" / "stems" / "low.wav").exists()
-    assert any("low.wav" in line for line in log)
+    export.write_stems(folder, {"id": "ex", "parts": [{"name": "lead"}]}, stems, log=lambda *_: None)
+    assert [p.name for p in (folder / "out" / "stems").iterdir()] == ["lead.wav"]
+
+
+def test_stems_folder_is_rebuilt_every_time(tmp_path):
+    """out/stems/ はレンダーが持つフォルダー。置かれたファイルも古い記録も消し、今の曲のステムだけにする。"""
+    folder, _ = make_folder(tmp_path, "game")
+    stem_dir = folder / "out" / "stems"
+    (stem_dir / "sub").mkdir(parents=True)
+    sf.write(stem_dir / "reference.wav", master(0.25), SR)
+    (folder / "build").mkdir()
+    (folder / "build" / "stems_export.json").write_text("{}", encoding="utf-8")
+    export.write_stems(folder, {"id": "ex", "parts": [{"name": "lead"}]}, {"lead": master(0.5)}, log=lambda *_: None)
+    assert [p.name for p in stem_dir.iterdir()] == ["lead.wav"]
+    assert not (folder / "build" / "stems_export.json").exists()
+
+
+def test_stem_names_follow_part_order_and_case_collisions():
+    files = export._stem_file_names(["lead", ".lead", "Lead", "a/b"])
+    assert files == {"lead": "lead.wav", ".lead": "lead_2.wav", "Lead": "Lead_3.wav", "a/b": "a_b.wav"}
 
 
 def test_write_stems_scales_all_parts_together_when_a_stem_is_too_loud(tmp_path):
@@ -243,113 +259,9 @@ def test_missing_mutagen_names_setup(tmp_path, monkeypatch):
     assert "wav" in write(folder2, song2, master(), mp3=False)[0]
 
 
-def test_stems_do_not_overwrite_a_users_file(tmp_path):
-    folder, _ = make_folder(tmp_path, "game")
-    stem_dir = folder / "out" / "stems"
-    stem_dir.mkdir(parents=True)
-    user = stem_dir / "Reference.wav"
-    sf.write(user, master(0.25), SR)
-    before = user.read_bytes()
-    song = {"id": "ex", "parts": [{"name": "reference"}]}
-    written = export.write_stems(folder, song, {"reference": master(0.5)}, log=lambda *_: None)
-    assert written["reference"] == stem_dir / "reference_2.wav"
-    assert user.read_bytes() == before
-    export.write_stems(folder, {"id": "ex", "parts": []}, {}, log=lambda *_: None)
-    assert user.exists() and not written["reference"].exists()
-
-
-def test_renaming_a_part_by_case_keeps_its_stem(tmp_path):
-    folder, _ = make_folder(tmp_path, "game")
-    export.write_stems(folder, {"id": "ex", "parts": [{"name": "lead"}]}, {"lead": master(0.5)}, log=lambda *_: None)
-    written = export.write_stems(folder, {"id": "ex", "parts": [{"name": "Lead"}]}, {"Lead": master(0.5)}, log=lambda *_: None)
-    assert written["Lead"].name == "Lead.wav"
-    assert [p.name.lower() for p in (folder / "out" / "stems").iterdir()] == ["lead.wav"]
-
-
 def test_stem_names_avoid_windows_reserved_names():
     names = [".NUL", "con", "Com1.x", "console", ".COM¹", "lpt³"]
     assert [export._stem_base(n) for n in names] == ["_NUL", "_con", "_Com1.x", "console", "_COM¹", "_lpt³"]
-
-
-def test_stem_names_avoid_names_that_open_a_users_file(tmp_path, monkeypatch):
-    """Windows の 8.3 形式の短縮名（REFEREN~1.WAV）のように、一覧に無い名前で利用者のファイルが開ける場合。"""
-    real_exists = type(tmp_path).exists
-    monkeypatch.setattr(type(tmp_path), "exists",
-                        lambda self, *a, **k: self.name.lower() == "referen~1.wav" or real_exists(self, *a, **k))
-    assert export._pick_stem_path(tmp_path, "REFEREN~1", set(), [], []).name == "REFEREN~1_2.wav"
-
-
-def test_stem_names_do_not_reuse_a_stem_written_in_the_same_render(tmp_path):
-    """前回の記録にあるファイルでも、このレンダーで書いたばかりなら（短縮名などで同じファイルに届くなら）使わない。"""
-    first = tmp_path / "a.wav"
-    sf.write(first, master(0.1), SR)
-    assert export._pick_stem_path(tmp_path, "a", set(), [first], []) == first
-    assert export._pick_stem_path(tmp_path, "a", set(), [first], [first]).name == "a_2.wav"
-
-
-def test_stems_written_before_a_failure_are_still_ours(tmp_path, monkeypatch):
-    folder, _ = make_folder(tmp_path, "game")
-    song = {"id": "ex", "parts": [{"name": "lead"}, {"name": "low"}]}
-    stems = {"lead": master(0.5), "low": master(0.5)}
-    real_write = export._write_chunked
-    def full_disk(path, *args, **kwargs):
-        if path.name == "low.wav":
-            raise OSError("ディスクがいっぱい")
-        return real_write(path, *args, **kwargs)
-    monkeypatch.setattr(export, "_write_chunked", full_disk)
-    with pytest.raises(OSError):
-        export.write_stems(folder, song, stems, log=lambda *_: None)
-    monkeypatch.undo()
-    record = json.loads((folder / "build" / "stems_export.json").read_text(encoding="utf-8"))
-    assert record == {"files": ["lead.wav"]}  # 作れなかった low.wav は記録しない
-    written = export.write_stems(folder, song, stems, log=lambda *_: None)
-    assert written["lead"].name == "lead.wav"
-    assert sorted(p.name for p in (folder / "out" / "stems").iterdir()) == ["lead.wav", "low.wav"]
-
-
-def test_users_file_placed_where_a_stem_failed_is_kept(tmp_path, monkeypatch):
-    folder, _ = make_folder(tmp_path, "game")
-    song = {"id": "ex", "parts": [{"name": "lead"}, {"name": "low"}]}
-    stems = {"lead": master(0.5), "low": master(0.5)}
-    real_write = export._write_chunked
-    def fail_low(path, *args, **kwargs):
-        if path.name == "low.wav":
-            raise OSError("失敗")
-        return real_write(path, *args, **kwargs)
-    monkeypatch.setattr(export, "_write_chunked", fail_low)
-    with pytest.raises(OSError):
-        export.write_stems(folder, song, stems, log=lambda *_: None)
-    monkeypatch.undo()
-    user = folder / "out" / "stems" / "low.wav"
-    sf.write(user, master(0.25), SR)
-    export.write_stems(folder, {"id": "ex", "parts": [{"name": "lead"}]}, stems, log=lambda *_: None)
-    assert user.exists()
-
-
-def test_stem_record_is_replaced_not_truncated(tmp_path):
-    folder, _ = make_folder(tmp_path, "game")
-    export.write_stems(folder, {"id": "ex", "parts": [{"name": "lead"}]}, {"lead": master(0.5)}, log=lambda *_: None)
-    assert not list((folder / "build").glob("*.tmp"))
-
-
-def test_stem_that_could_not_be_removed_is_retried(tmp_path, monkeypatch):
-    folder, _ = make_folder(tmp_path, "game")
-    both = {"id": "ex", "parts": [{"name": "lead"}, {"name": "low"}]}
-    stems = {"lead": master(0.5), "low": master(0.5)}
-    export.write_stems(folder, both, stems, log=lambda *_: None)
-    only_lead = {"id": "ex", "parts": [{"name": "lead"}]}
-    real_unlink = type(tmp_path).unlink
-    def locked(self, *args, **kwargs):
-        if self.name == "low.wav":
-            raise PermissionError("使用中")
-        return real_unlink(self, *args, **kwargs)
-    monkeypatch.setattr(type(tmp_path), "unlink", locked)
-    log = []
-    export.write_stems(folder, only_lead, stems, log=log.append)
-    assert any("low.wav を消せませんでした" in line for line in log)
-    monkeypatch.undo()
-    export.write_stems(folder, only_lead, stems, log=lambda *_: None)
-    assert not (folder / "out" / "stems" / "low.wav").exists()
 
 
 def test_stem_names_stay_inside_out_stems(tmp_path):
@@ -361,16 +273,6 @@ def test_stem_names_stay_inside_out_stems(tmp_path):
     assert all(p.parent == stem_dir for p in written.values())
     assert len(set(written.values())) == 4
     assert not (folder / "out" / "ex.wav").exists()
-
-
-def test_write_stems_keeps_files_the_user_put_there(tmp_path):
-    folder, _ = make_folder(tmp_path, "game")
-    song = {"id": "ex", "parts": [{"name": "lead"}]}
-    export.write_stems(folder, song, {"lead": master(0.5)}, log=lambda *_: None)
-    user = folder / "out" / "stems" / "reference.wav"
-    sf.write(user, master(0.5), SR)
-    export.write_stems(folder, song, {"lead": master(0.5)}, log=lambda *_: None)
-    assert user.exists()
 
 
 @pytest.mark.slow
