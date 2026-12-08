@@ -27,7 +27,9 @@ def seamless():
 
 
 def test_registered_order_is_fixed():
-    assert registered()[:2] == ["seam_click", "seam_level"]
+    # 音符のチェックが先に並ぶ（設計記録 4 節）。音のチェックの中では seam_click、seam_level の順。
+    audio = [cid for cid in registered() if cid.startswith("seam_")]
+    assert audio == ["seam_click", "seam_level"] and registered()[-2:] == audio
 
 
 def test_seamless_loop_has_no_issues():

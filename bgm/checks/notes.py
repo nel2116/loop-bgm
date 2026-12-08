@@ -1,6 +1,134 @@
-"""音符のチェック（build/notes.json・song・profile だけを読む）。
+"""音符のチェック（build/notes.json・song・profile と楽器カタログだけを読む）。
 
-#75 ではまだ無い。追加するときは @note_check("<id>") を付けた関数を書き、Tests/test_checks_notes.py で確かめる。
+チェックは @note_check("<id>") を付けた関数で書き、Tests/test_checks_notes.py で確かめる。
+下の補助関数（音名、鳴っているパートの列挙、和音の最高音）は後続の音符チェックでも使う。
 """
 
-from . import note_check  # noqa: F401
+import math
+
+from ..instruments import SAMPLED
+from . import Issue, note_check
+
+NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+
+# しきい値（初版の仮の値。試聴と見本曲の結果を見て見直す）
+MELODY_SPAN_MAX = 18            # メロディの最高音と最低音の差の上限（半音、1.5 オクターブ）
+MELODY_LEAP = 12                # これ以上の上下を大きな跳躍とみなす（半音、1 オクターブ）
+MELODY_LEAP_RATIO_MAX = 0.10    # 大きな跳躍が音の移動全体に占める割合の上限
+MELODY_LEAP_MIN_COUNT = 2       # 短いメロディで 1 回の跳躍だけで警告しないための下限
+
+
+# ---- 補助関数 ----
+
+def note_name(midi):
+    """MIDI 番号を音名にする（C4 = 60、シャープ表記）。"""
+    return f"{NAMES[midi % 12]}{midi // 12 - 1}"
+
+
+def instrument_name(name):
+    """楽器の日本語名（カタログに無ければ id のまま）。"""
+    spec = SAMPLED.get(name)
+    return spec["ja"] if spec else name
+
+
+def instrument_range(name):
+    """サンプル楽器の鳴らせる MIDI の範囲 (low, high)。合成音源など範囲の無い楽器は None。"""
+    return SAMPLED.get(name, {}).get("range")
+
+
+def sounding_parts(ctx):
+    """実際に聞こえるパート（notes.json の part と song の part の組）を song の順に返す。
+
+    mute のパートと、どこかに solo があるときの solo でないパートは除く（mix と同じ判定）。
+    """
+    song_parts = {p.get("name"): p for p in ctx.song.get("parts", [])}
+    solo = any(p.get("solo") for p in song_parts.values())
+    for part in ctx.notes.get("parts", []):
+        spec = song_parts.get(part["name"], {})
+        if spec.get("mute") or (solo and not spec.get("solo")):
+            continue
+        yield part, spec
+
+
+def pitched_events(part):
+    """音程のあるイベント（midi が数のもの）だけを返す。"""
+    return [e for e in part.get("events", []) if isinstance(e.get("midi"), int)]
+
+
+def top_line(events):
+    """同じ位置の音（和音）は最高音にして、時間順の (time, bar, midi) の列を返す。"""
+    tops = {}
+    for e in events:
+        key = round(e["time"], 6)
+        if key not in tops or e["midi"] > tops[key][2]:
+            tops[key] = (e["time"], e["bar"], e["midi"])
+    return [tops[k] for k in sorted(tops)]
+
+
+def _bars(values):
+    return tuple(sorted(set(values)))
+
+
+def _octave_hint(low_out, high_out, low, high):
+    """はみ出した音を範囲に戻す octave の書き方。上下両方にはみ出すときは文で返す。"""
+    if high_out and not low_out:
+        return f'"octave": -{math.ceil((max(high_out) - high) / 12)}'
+    if low_out and not high_out:
+        return f'"octave": {math.ceil((low - min(low_out)) / 12)}'
+    return f"音の幅が {note_name(low)}〜{note_name(high)} に収まるように、高すぎる音と低すぎる音を書き直してください"
+
+
+# ---- チェック ----
+
+@note_check("range")
+def check_range(ctx):
+    """楽器の鳴らせる高さの外にある音（サンプルが無い音）。パートごとに 1 件の error。"""
+    for part, _ in sounding_parts(ctx):
+        if part.get("type") == "drums":
+            continue
+        outside = {}  # 楽器 -> [(bar, midi)]
+        for e in pitched_events(part):
+            bounds = instrument_range(e.get("instrument"))
+            if bounds and not bounds[0] <= e["midi"] <= bounds[1]:
+                outside.setdefault(e["instrument"], []).append((e["bar"], e["midi"]))
+        if not outside:
+            continue
+        phrases, hints, bars = [], [], []
+        for inst, found in outside.items():
+            low, high = instrument_range(inst)
+            midis = sorted({m for _, m in found})
+            high_out = [m for m in midis if m > high]
+            low_out = [m for m in midis if m < low]
+            kind = "高さ" if not low_out else "低さ" if not high_out else "高さ・低さ"
+            phrases.append(f"{instrument_name(inst)}で鳴らせない{kind}の音があります"
+                           f"（{', '.join(note_name(m) for m in midis)}。鳴らせるのは {note_name(low)}〜{note_name(high)}）")
+            hints.append(_octave_hint(low_out, high_out, low, high))
+            bars.extend(b for b, _ in found)
+        yield Issue(level="error", check="range", part=part["name"], bars=_bars(bars),
+                    message="、".join(phrases), hint=" / ".join(dict.fromkeys(hints)))
+
+
+@note_check("melody_range")
+def check_melody_range(ctx):
+    """メロディの音域が広すぎる、または大きな跳躍が多い。条件ごとに 1 件の warning。"""
+    for part, _ in sounding_parts(ctx):
+        if part.get("role") != "melody" or part.get("type") == "drums":
+            continue
+        line = top_line(pitched_events(part))
+        if len(line) < 2:
+            continue
+        midis = [m for _, _, m in line]
+        lowest, highest = min(midis), max(midis)
+        if highest - lowest > MELODY_SPAN_MAX:
+            bars = [b for _, b, m in line if m in (lowest, highest)]
+            yield Issue(level="warning", check="melody_range", part=part["name"], bars=_bars(bars),
+                        message=f"メロディの音域が {highest - lowest} 半音（{note_name(lowest)}〜{note_name(highest)}）あり、"
+                                f"{MELODY_SPAN_MAX} 半音（1.5 オクターブ）を超えています",
+                        hint="いちばん高い音か低い音のあたりを 1 オクターブ動かして、音域を狭めてください")
+        leaps = [(b, abs(m - prev)) for (_, _, prev), (_, b, m) in zip(line, line[1:]) if abs(m - prev) >= MELODY_LEAP]
+        moves = len(line) - 1
+        if len(leaps) >= MELODY_LEAP_MIN_COUNT and len(leaps) / moves > MELODY_LEAP_RATIO_MAX:
+            yield Issue(level="warning", check="melody_range", part=part["name"], bars=_bars(b for b, _ in leaps),
+                        message=f"1 オクターブ以上の跳躍が {len(leaps)} 回あり、音の移動 {moves} 回の "
+                                f"{round(100 * len(leaps) / moves)}% を占めています",
+                        hint="跳躍の先の音を 1 オクターブ動かして、となりの音に近づけてください")
