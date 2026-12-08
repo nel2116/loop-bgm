@@ -115,6 +115,21 @@ def _octave_hint(midis, low, high, octave):
     return _rewrite_hint(low, high)
 
 
+def _octave_unverifiable(song, name, spec):
+    """octave を勧めても変奏前の検証に通るか、ここでは確かめきれないパートか。
+
+    度数のメロディ（phrases）は基準オクターブ・移調前の音など生成器ごとの制約がある。variation の rest で休む音と、
+    copy の元になっているパートの音（コピー先で変奏前に検証される）は notes.json に残らない。
+    これらには octave を勧めず、音の書き直しを案内する（#81 のユーザー判断）。
+    """
+    if "phrases" in spec:
+        return True
+    rules = song.get("variation", [])
+    if isinstance(rules, list) and any(isinstance(r, dict) and r.get("part") == name and r.get("do") == "rest" for r in rules):
+        return True
+    return any(isinstance(p, dict) and p.get("copy") == name for p in song.get("parts", []))
+
+
 # ---- チェック ----
 
 @note_check("range")
@@ -132,6 +147,7 @@ def check_range(ctx):
         if not outside:
             continue
         phrases, hints, bars = [], [], []
+        rewrite_only = _octave_unverifiable(ctx.song, part["name"], spec)
         for inst, found in outside.items():
             low, high = instrument_range(inst)
             midis = sorted({m for _, m in found})
@@ -141,9 +157,7 @@ def check_range(ctx):
             phrases.append(f"{instrument_name(inst)}で鳴らせない{kind}の音があります"
                            f"（{', '.join(note_name(m) for m in midis)}。鳴らせるのは {note_name(low)}〜{note_name(high)}）")
             played = [e["midi"] for e in pitched_events(part) if e.get("instrument") == inst]
-            # 度数で書くメロディ（phrases）の octave は基準オクターブ・移調前の音・変奏で休む音など生成器ごとの制約があり、
-            # ここでは確かめきれないので octave は勧めず、音の書き直しを案内する（#81 のユーザー判断）。
-            hints.append(_rewrite_hint(low, high) if "phrases" in spec else _octave_hint(played, low, high, octave))
+            hints.append(_rewrite_hint(low, high) if rewrite_only else _octave_hint(played, low, high, octave))
             bars.extend(b for b, _ in found)
         yield Issue(level="error", check="range", part=part["name"], bars=_bars(bars),
                     message="、".join(phrases), hint=" / ".join(dict.fromkeys(hints)))

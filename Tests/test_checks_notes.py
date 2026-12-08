@@ -109,6 +109,27 @@ def test_degree_melodies_get_a_rewrite_hint_instead_of_octave():
     assert next(iter(check_range(ctx))).hint == '"octave": 1'
 
 
+@pytest.mark.parametrize("extra", [
+    {"variation": [{"section": "B", "part": "melody", "do": "rest"}]},
+    {"parts": [{"name": "melody"}, {"name": "pad", "copy": "melody", "instrument": "square"}]},
+])
+def test_parts_with_rest_variation_or_copied_parts_get_a_rewrite_hint(extra):
+    # 休む音やコピー先で検証される音は notes.json に残らず octave の正しさを確かめきれないので、書き直しを案内する。
+    events = [event(1, 0.0, 60, "glockenspiel")]
+    song_parts = extra.pop("parts", [{"name": "melody"}])
+    ctx = context(part("melody", events, instrument="glockenspiel"), song_parts=song_parts, **extra)
+    (issue,) = check_range(ctx)
+    assert "octave" not in issue.hint and "書き直して" in issue.hint
+
+
+def test_other_variations_keep_the_octave_hint():
+    events = [event(1, 0.0, 60, "glockenspiel")]
+    ctx = context(part("melody", events, instrument="glockenspiel"), song_parts=[{"name": "melody"}],
+                  variation=[{"section": "B", "part": "melody", "do": "octave_up"},
+                             {"section": "B", "part": "bass", "do": "rest"}])
+    assert next(iter(check_range(ctx))).hint == '"octave": 1'
+
+
 def test_hint_keeps_a_fractional_octave():
     # 絶対音のフルートで octave: 1.5 のとき実音は 78 と 108。両方収めるには 0.5（-1 ではない）。
     events = [event(1, 0.0, 78, "flute"), event(2, 0.0, 108, "flute")]
