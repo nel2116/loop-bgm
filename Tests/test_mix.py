@@ -92,6 +92,16 @@ def test_voice_band_leaves_melody_and_bass(part):
 
 # ---------------------------------------------------------------- pan
 
+
+def test_non_string_role_is_treated_as_role_less():
+    """読み込みを通る role=[] でも止まらず、書いた pan は保ち、書いていなければ中央（Codex 指摘）。"""
+    song = {"loop": True, "parts": [{"name": "a", "role": [], "pan": -0.5, "volume": 1.0},
+                                    {"name": "b", "role": [], "volume": 1.0}]}
+    assert mix.default_pans(song) == {"b": 0.0}
+    stem = tone(200)
+    out = mix.mix_stems(song, {"a": stem.copy(), "b": stem.copy()}, PROFILES["game"])
+    assert out.shape == stem.shape and np.isfinite(out).all()
+
 def test_default_pan_by_role_and_written_pan_kept():
     song = {"loop": True, "parts": [
         {"name": "m", "role": "melody"},
@@ -147,6 +157,18 @@ def test_finish_hits_target_lufs_when_peak_allows(usage):
     assert sample_peak_db(master) <= -1.0
     assert info["gain"] == pytest.approx(float(np.abs(master).max() / np.abs(x).max()), rel=1e-4)
 
+
+
+def test_finish_remeasures_when_gating_changes():
+    """増幅で絶対ゲート（-70 LUFS）を通る区間が増えても、掛けたあとで測り直して目標に合わせる（Codex 指摘）。"""
+    unit = tone(1000, n=2 * SR, amp=1.0)
+    unit_lufs = integrated_lufs(unit)
+    loud = unit * np.float32(10 ** ((-69 - unit_lufs) / 20))
+    quiet = np.tile(unit, (9, 1)) * np.float32(10 ** ((-75 - unit_lufs) / 20))
+    x = np.concatenate([loud, quiet])
+    master, _ = mix.finish(song_for("game"), x, PROFILES["game"])
+    assert integrated_lufs(master) == pytest.approx(PROFILES["game"].lufs, abs=0.1)
+    assert sample_peak_db(master) <= -1.0
 
 def test_finish_stops_at_peak_ceiling():
     """ピークの大きい信号は目標に届かなくても -1 dBFS で頭打ち。"""

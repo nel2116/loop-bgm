@@ -26,11 +26,15 @@ DEFAULT_PAN = {"bass": 0.0, "melody": 0.0, "rhythm": 0.0, "chords": -0.3, "arran
 PAN_SPREAD = 0.2                # 同じ役割の 2 つめ以降を既定値から 0.2 ずつ外へ・内へ交互にずらす
 DEFAULT_VOLUME = 0.8
 END_FADE_SECONDS = 0.05
+LUFS_TOLERANCE = 0.05           # 掛けたあとで測り直し、目標とのずれがこれ以下になるまで補正する
+LUFS_MAX_PASSES = 4             # 測り直しの上限回数（ゲートを通る区間が変わる入力でも有限で止める）
 
 
 def _role(part):
-    """パートの役割。role がないドラムは rhythm とみなす。"""
+    """パートの役割。role がないドラムは rhythm とみなす。文字列でない role は役割なしとして扱う。"""
     role = part.get("role")
+    if not isinstance(role, str):
+        role = None
     if role is None and _is_drums(part):
         return "rhythm"
     return role
@@ -119,6 +123,8 @@ def mix_stems(song, stems, profile):
 def finish(song, mixed, profile):
     """積分ラウドネスを profile.lufs に合わせ、サンプルピークが PEAK_CEILING_DB を超えるなら超えない所まで下げる。
 
+    掛けたあとのラウドネスを測り直し、ゲートを通る区間が変わってずれた分を補正する（最大 LUFS_MAX_PASSES 回）。
+
     そのうえで master.gain_db の減衰だけを掛け、ループしない曲は終わりをフェードする。
     無音や短くて測れない入力は従来どおりピークを PEAK_CEILING_DB にそろえる。
     """
@@ -127,9 +133,14 @@ def finish(song, mixed, profile):
     ceiling = 10 ** (PEAK_CEILING_DB / 20)
     lufs = integrated_lufs(mix)
     if math.isfinite(lufs):
-        gain = 10 ** ((profile.lufs - lufs) / 20)
-        if peak * gain > ceiling:
-            gain = ceiling / peak
+        # 絶対ゲート（-70 LUFS）を通る区間は音量で変わるので、掛けた結果を測り直して補正する。
+        gain = 1.0
+        for _ in range(LUFS_MAX_PASSES):
+            gain = min(gain * 10 ** ((profile.lufs - lufs) / 20), ceiling / peak)
+            lufs = integrated_lufs(mix * np.float32(gain))
+            if not math.isfinite(lufs) or abs(lufs - profile.lufs) <= LUFS_TOLERANCE \
+                    or (gain >= ceiling / peak and lufs < profile.lufs):
+                break
     else:
         gain = ceiling / peak if peak > 0 else 1.0
     gain *= 10 ** (min(0, song["master"]["gain_db"]) / 20)
