@@ -354,12 +354,12 @@ def test_stem_that_could_not_be_removed_is_retried(tmp_path, monkeypatch):
 
 def test_stem_names_stay_inside_out_stems(tmp_path):
     folder, _ = make_folder(tmp_path, "game")
-    song = {"id": "ex", "parts": [{"name": "../ex"}, {"name": ".._ex"}, {"name": "a:b"}]}
+    song = {"id": "ex", "parts": [{"name": "../ex"}, {"name": ".._ex"}, {"name": "a:b"}, {"name": "group\\lead"}]}
     stems = {p["name"]: master(0.5) for p in song["parts"]}
     written = export.write_stems(folder, song, stems, log=lambda *_: None)
     stem_dir = folder / "out" / "stems"
     assert all(p.parent == stem_dir for p in written.values())
-    assert len(set(written.values())) == 3
+    assert len(set(written.values())) == 4
     assert not (folder / "out" / "ex.wav").exists()
 
 

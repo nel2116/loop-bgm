@@ -202,7 +202,7 @@ def _stem_base(name):
 
     フォルダーの区切りなどファイル名に使えない文字は _ にし、Windows の予約名（NUL、COM¹ など）には先頭に _ を付ける。
     """
-    base = re.sub(r'[\/:*?"<>|\x00-\x1f]', "_", name).strip(" .") or "_"
+    base = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name).strip(" .") or "_"
     if base.split(".")[0].strip(" ").upper() in WINDOWS_RESERVED:
         base = f"_{base}"
     return base
