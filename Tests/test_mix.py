@@ -102,6 +102,22 @@ def test_non_string_role_is_treated_as_role_less():
     out = mix.mix_stems(song, {"a": stem.copy(), "b": stem.copy()}, PROFILES["game"])
     assert out.shape == stem.shape and np.isfinite(out).all()
 
+
+def test_one_shot_keeps_filter_tail_of_short_stems():
+    """ループしない曲の短いステムは、ミックスの長さまでゼロを足してからハイパスを掛ける（Codex 指摘）。"""
+    short = np.zeros((SR // 10, 2), np.float32)
+    short[-2] = 1.0
+    long = np.zeros((SR // 2, 2), np.float32)
+    song = {"loop": False, "parts": [{"name": "m", "role": "melody", "pan": 0, "volume": 1.0},
+                                     {"name": "b", "role": "bass", "pan": 0, "volume": 1.0}]}
+    out = mix.mix_stems(song, {"m": short.copy(), "b": long}, PROFILES["game"])
+    padded = mix._filter(np.concatenate([short, np.zeros((len(long) - len(short), 2), np.float32)]),
+                         mix.part_filters(song["parts"][0], PROFILES["game"]), ring=False)
+    gl, _ = render.pan_gains(0)
+    assert np.allclose(out[:, 0], padded[:, 0] * gl, atol=1e-6)
+    assert np.abs(out[len(short):, 0]).max() > 1e-3   # 余韻が短いステムの終わりを越えて続く
+
+
 def test_default_pan_by_role_and_written_pan_kept():
     song = {"loop": True, "parts": [
         {"name": "m", "role": "melody"},

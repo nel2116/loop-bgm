@@ -116,7 +116,12 @@ def mix_stems(song, stems, profile):
     for part in song["parts"]:
         if part.get("mute") or (solo and not part.get("solo")):
             continue
-        a = _filter(stems[part["name"]], part_filters(part, profile), ring=song["loop"])
+        a = stems[part["name"]]
+        biquads = part_filters(part, profile)
+        if not song["loop"] and biquads and len(a) < n:
+            # ワンショットの短いステムは曲の長さまでゼロを足してから掛け、フィルターの余韻を途中で切らない。
+            a = np.concatenate([a, np.zeros((n - len(a), a.shape[1]), a.dtype)])
+        a = _filter(a, biquads, ring=song["loop"])
         gl, gr = pan_gains(part.get("pan", pans.get(part["name"], 0.0)))
         mix[:len(a)] += a * (np.array([gl, gr], np.float32) * np.float32(part.get("volume", DEFAULT_VOLUME)))
     return mix
