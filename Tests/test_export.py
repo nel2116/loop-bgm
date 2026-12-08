@@ -4,6 +4,9 @@
 """
 
 import json
+import os
+import stat
+import sys
 
 import numpy as np
 import pytest
@@ -155,7 +158,7 @@ def test_history_and_last_song_unchanged(tmp_path):
 
 def test_mp3_failure_is_logged_not_raised(tmp_path, monkeypatch):
     def broken(*args, **kwargs):
-        raise sf.LibsndfileError(0, "MP3 なし")
+        raise OSError("MP3 なし")
     monkeypatch.setattr(export, "_write_chunked", broken)
     folder, song = make_folder(tmp_path, "video", loop=False)
     written, log = write(folder, song, master())
@@ -189,6 +192,57 @@ def test_write_stems_scales_all_parts_together_when_a_stem_is_too_loud(tmp_path)
     assert np.abs(loud).max() < 1.0 and np.abs(loud).max() > 0.99
     assert np.abs(loud).max() / np.abs(soft).max() == pytest.approx(4.0, rel=1e-3)
     assert any("下げて" in line for line in log)
+
+
+def test_read_only_mp3_is_logged_and_the_rest_is_written(tmp_path):
+    folder, song = make_folder(tmp_path, "video")
+    write(folder, song, master())
+    mp3 = folder / "out" / "ex.mp3"
+    os.chmod(mp3, stat.S_IREAD)
+    try:
+        written, log = write(folder, song, master())
+    finally:
+        os.chmod(mp3, stat.S_IREAD | stat.S_IWRITE)
+    assert "mp3" not in written
+    assert {"wav", "long_wav", "long_mp3"} <= set(written)
+    assert any("ex.mp3 の書き出しに失敗" in line for line in log)
+
+
+def test_ogg_failure_is_a_japanese_oserror(tmp_path):
+    folder, song = make_folder(tmp_path, "game")
+    (folder / "out" / "ex.ogg").mkdir(parents=True)
+    with pytest.raises(OSError, match="ex.ogg を書き出せませんでした"):
+        write(folder, song, master())
+
+
+def test_missing_mutagen_names_setup(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "mutagen", None)
+    folder, song = make_folder(tmp_path, "game")
+    with pytest.raises(OSError, match="setup.ps1"):
+        write(folder, song, master())
+    folder2, song2 = make_folder(tmp_path / "video", "video")
+    assert "wav" in write(folder2, song2, master(), mp3=False)[0]
+
+
+def test_stem_names_stay_inside_out_stems(tmp_path):
+    folder, _ = make_folder(tmp_path, "game")
+    song = {"id": "ex", "parts": [{"name": "../ex"}, {"name": ".._ex"}, {"name": "a:b"}]}
+    stems = {p["name"]: master(0.5) for p in song["parts"]}
+    written = export.write_stems(folder, song, stems, log=lambda *_: None)
+    stem_dir = folder / "out" / "stems"
+    assert all(p.parent == stem_dir for p in written.values())
+    assert len(set(written.values())) == 3
+    assert not (folder / "out" / "ex.wav").exists()
+
+
+def test_write_stems_keeps_files_the_user_put_there(tmp_path):
+    folder, _ = make_folder(tmp_path, "game")
+    song = {"id": "ex", "parts": [{"name": "lead"}]}
+    export.write_stems(folder, song, {"lead": master(0.5)}, log=lambda *_: None)
+    user = folder / "out" / "stems" / "reference.wav"
+    sf.write(user, master(0.5), SR)
+    export.write_stems(folder, song, {"lead": master(0.5)}, log=lambda *_: None)
+    assert user.exists()
 
 
 @pytest.mark.slow

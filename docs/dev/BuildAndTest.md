@@ -6,6 +6,7 @@
 
 ```powershell
 ./setup.ps1                     # creates .venv (Python 3.12+) and runs pip install -e .[dev]
+                                # re-run it when pyproject.toml dependencies change (e.g. mutagen, #80)
 .venv/Scripts/python -m bgm fetch xylophone contrabass_pizz   # download only the instruments you need
 .venv/Scripts/python -m bgm fetch                              # or all of them (about 1.2 GB)
 ```

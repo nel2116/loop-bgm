@@ -5,12 +5,14 @@ WAV はいつも作り、OGG・MP3・長尺版は用途（profile.outputs）で�
 history/ と last_song.json は曲フォルダーに置いたまま。
 """
 
+import json
+import re
 import shutil
 import time
+from pathlib import Path
 
 import numpy as np
 import soundfile as sf
-from mutagen.oggvorbis import OggVorbis
 
 from .paths import SR
 
@@ -48,43 +50,88 @@ def _clean_old_layout(folder, song, log):
         log(f"  古い場所の書き出しを片付けました: {', '.join(removed)}")
 
 
-def long_version(master, seconds=LONG_MINUTES * 60, fade_seconds=LONG_FADE_SECONDS):
-    """ループを繰り返して seconds 秒（元が長ければ元の長さ）にし、最後の fade_seconds 秒をフェードアウトする。"""
-    n = max(int(seconds * SR), len(master))
-    reps = -(-n // len(master))
-    out = np.tile(master, (reps, 1))[:n].astype(np.float32)
+def _long_chunks(master, seconds, fade_seconds):
+    """長尺版を CHUNK フレームずつ返す。全体をメモリに置かない（10 分のステレオは float32 で約 200 MB）。"""
+    m = len(master)
+    n = max(int(seconds * SR), m)
     k = min(int(fade_seconds * SR), n)
-    curve = np.cos(np.linspace(0.0, np.pi / 2, k, dtype=np.float64)) ** 2
-    out[n - k:] *= curve.astype(np.float32)[:, None]
-    return out
+    for start in range(0, n, CHUNK):
+        idx = np.arange(start, min(start + CHUNK, n))
+        block = master[idx % m].astype(np.float32)
+        faded = idx >= n - k
+        if faded.any():
+            pos = (idx[faded] - (n - k)) / max(k - 1, 1)
+            block[faded] *= (np.cos(pos * np.pi / 2) ** 2).astype(np.float32)[:, None]
+        yield block
 
 
-def _write_chunked(path, audio, **kwargs):
-    """OGG・MP3 を CHUNK フレームずつ書く（大きな配列を一度に渡すと Windows でスタックオーバーフローで落ちる）。"""
-    with sf.SoundFile(path, "w", SR, audio.shape[1], **kwargs) as f:
-        for start in range(0, len(audio), CHUNK):
-            f.write(audio[start:start + CHUNK])
+def long_version(master, seconds=LONG_MINUTES * 60, fade_seconds=LONG_FADE_SECONDS):
+    """ループを繰り返して seconds 秒（元が長ければ元の長さ）にし、最後の fade_seconds 秒をフェードアウトした配列。"""
+    return np.concatenate(list(_long_chunks(master, seconds, fade_seconds)))
 
 
-def _write_mp3(path, audio, log):
-    """MP3 を soundfile で書く。この環境の libsndfile が MP3 に対応していなければ False。"""
+def _chunks(audio):
+    for start in range(0, len(audio), CHUNK):
+        yield audio[start:start + CHUNK]
+
+
+def _write_chunked(path, chunks, **kwargs):
+    """CHUNK フレームずつ書く（OGG・MP3 は大きな配列を一度に渡すと Windows でスタックオーバーフローで落ちる）。
+
+    soundfile の失敗は、書けなかったファイルを示す日本語の OSError にする（CLI がエラーとして表示する）。
+    """
     try:
-        _write_chunked(path, audio, format="MP3", subtype="MPEG_LAYER_III", compression_level=MP3_LEVEL, bitrate_mode="CONSTANT")
-    except (sf.LibsndfileError, ValueError, TypeError) as e:
-        path.unlink(missing_ok=True)
-        log(f"  {path.name} の書き出しに失敗しました（soundfile の MP3 対応を確かめてください）: {e}")
+        with sf.SoundFile(path, "w", SR, 2, **kwargs) as f:
+            for block in chunks:
+                f.write(block)
+    except sf.LibsndfileError as e:
+        raise OSError(f"{path} を書き出せませんでした: {e}") from e
+
+
+def _remove(paths, message, log):
+    """paths を消して、消せた名前を message に続けて 1 行ログに出す。消せなかったものもログに出して続ける。"""
+    removed = []
+    for p in paths:
+        try:
+            p.unlink(missing_ok=True)
+            removed.append(p.name)
+        except OSError as e:
+            log(f"  {p.name} を消せませんでした: {e}")
+    if removed:
+        log(f"  {message}: {', '.join(removed)}")
+
+
+def _write_mp3(path, chunks, log):
+    """MP3 を soundfile で書く。書けなければ（MP3 に対応しない libsndfile、開けないファイル）ログに出して False。"""
+    try:
+        _write_chunked(path, chunks, format="MP3", subtype="MPEG_LAYER_III", compression_level=MP3_LEVEL, bitrate_mode="CONSTANT")
+    except (OSError, ValueError, TypeError) as e:
+        log(f"  {path.name} の書き出しに失敗しました（soundfile の MP3 対応とファイルの状態を確かめてください）: {e}")
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as e2:
+            log(f"  {path.name} を消せませんでした: {e2}")
         return False
     return True
 
 
 def _write_ogg(path, master, loop):
     """OGG Vorbis を書き、ループする曲には LOOPSTART=0 と LOOPLENGTH=<サンプル数> のタグを付ける。"""
-    _write_chunked(path, master, format="OGG", subtype="VORBIS")
-    if loop:
+    _write_chunked(path, _chunks(master), format="OGG", subtype="VORBIS")
+    if not loop:
+        return
+    try:
+        from mutagen import MutagenError
+        from mutagen.oggvorbis import OggVorbis
+    except ImportError as e:
+        raise OSError("OGG のループ情報を書く mutagen が入っていません。./setup.ps1 をもう一度実行してください") from e
+    try:
         tags = OggVorbis(path)
         tags["LOOPSTART"] = "0"
         tags["LOOPLENGTH"] = str(len(master))
         tags.save()
+    except MutagenError as e:
+        raise OSError(f"{path} にループ情報を書けませんでした: {e}") from e
 
 
 def _managed(out, song_id):
@@ -101,7 +148,7 @@ def write_outputs(folder, song, master, profile, *, mp3=True, log=print):
     """書き出したファイルを {"wav": Path, ほかに作れた "ogg" / "mp3" / "long_wav" / "long_mp3"} で返す。
 
     作る形式は profile.outputs（"ogg"、"mp3"、"long"）で決め、mp3=False なら MP3 は作らない。
-    今回作らない形式の古いファイルは out/ から消す。
+    今回作らない形式（と書き出しに失敗した MP3）の古いファイルは out/ から消す。
     """
     out = folder / "out"
     out.mkdir(exist_ok=True)
@@ -120,50 +167,72 @@ def write_outputs(folder, song, master, profile, *, mp3=True, log=print):
     wants = set(profile.outputs)
     loop = bool(song.get("loop"))
     make_mp3 = mp3 and "mp3" in wants
-    make_long = loop and "long" in wants
+    tried = set()
     if "ogg" in wants:
         _write_ogg(paths["ogg"], master, loop)
         written["ogg"] = paths["ogg"]
-    if make_mp3 and _write_mp3(paths["mp3"], master, log):
-        written["mp3"] = paths["mp3"]
-        if loop:
-            log(MP3_GAP_NOTE)
-    if make_long:
-        audio = long_version(master)
-        sf.write(paths["long_wav"], audio, SR, subtype="PCM_16")
+    if make_mp3:
+        tried.add("mp3")
+        if _write_mp3(paths["mp3"], _chunks(master), log):
+            written["mp3"] = paths["mp3"]
+            if loop:
+                log(MP3_GAP_NOTE)
+    if loop and "long" in wants:
+        long = (master, LONG_MINUTES * 60, LONG_FADE_SECONDS)
+        _write_chunked(paths["long_wav"], _long_chunks(*long), format="WAV", subtype="PCM_16")
         written["long_wav"] = paths["long_wav"]
-        if make_mp3 and _write_mp3(paths["long_mp3"], audio, log):
-            written["long_mp3"] = paths["long_mp3"]
+        if make_mp3:
+            tried.add("long_mp3")
+            if _write_mp3(paths["long_mp3"], _long_chunks(*long), log):
+                written["long_mp3"] = paths["long_mp3"]
 
-    stale = [p for kind, p in paths.items() if kind not in written and p.is_file()]
-    for p in stale:
-        p.unlink()
-    if stale:
-        log(f"  今回は作らない形式の古い書き出しを片付けました: {', '.join(p.name for p in stale)}")
+    stale = [p for kind, p in paths.items() if kind not in written and kind not in tried and p.is_file()]
+    _remove(stale, "今回は作らない形式の古い書き出しを片付けました", log)
     return written
+
+
+def _stem_file_names(names):
+    """パート名 → out/stems/ のファイル名。フォルダーの区切りなどファイル名に使えない文字は _ にし、重なれば番号を付ける。"""
+    files, used = {}, set()
+    for name in names:
+        base = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name).strip(" .") or "_"
+        stem, i = base, 2
+        while stem.lower() in used:
+            stem, i = f"{base}_{i}", i + 1
+        used.add(stem.lower())
+        files[name] = f"{stem}.wav"
+    return files
 
 
 def write_stems(folder, song, stems, *, log=print):
     """パートごとの音（音量と定位を掛ける前）を out/stems/<part>.wav（PCM_16）に書き、{part: Path} を返す。
 
-    いまの曲に無いパートの古いステムは消す。どれかのステムのピークが 1 を超えるときは、PCM_16 で切れないよう
-    全パートに同じ減衰を掛ける（パート間の音量の比は変えない）。
+    どれかのステムのピークが 1 を超えるときは、PCM_16 で切れないよう全パートに同じ減衰を掛ける（パート間の比は変えない）。
+    前回このレンダーが書いたステム（build/stems_export.json）のうち、いまの曲に無いものだけを消す。利用者が置いた
+    ファイルには触らない。
     """
     folder_out = folder / "out" / "stems"
     folder_out.mkdir(parents=True, exist_ok=True)
+    record = folder / "build" / "stems_export.json"
+    try:
+        previous = json.loads(record.read_text(encoding="utf-8"))["files"]
+    except (OSError, ValueError, KeyError, TypeError):
+        previous = []
     names = [p["name"] for p in song["parts"] if p["name"] in stems]
+    files = _stem_file_names(names)
     peak = max((float(np.abs(stems[n]).max()) for n in names if len(stems[n])), default=0.0)
     gain = np.float32(STEM_PEAK / peak) if peak > STEM_PEAK else np.float32(1.0)
     if gain < 1:
         log(f"  ステムのピークが {peak:.2f} なので、全パートを同じだけ {20 * np.log10(gain):.1f} dB 下げて書き出します")
     written = {}
     for name in names:
-        path = folder_out / f"{name}.wav"
-        sf.write(path, stems[name] * gain, SR, subtype="PCM_16")
+        path = folder_out / files[name]
+        _write_chunked(path, _chunks(stems[name] * gain), format="WAV", subtype="PCM_16")
         written[name] = path
-    stale = sorted(p for p in folder_out.glob("*.wav") if p not in written.values())
-    for p in stale:
-        p.unlink()
-    if stale:
-        log(f"  いまの曲に無いパートのステムを片付けました: {', '.join(p.name for p in stale)}")
+    keep = set(files.values())
+    stale = [folder_out / f for f in previous if isinstance(f, str) and f not in keep and Path(f).name == f
+             and (folder_out / f).is_file()]
+    _remove(stale, "いまの曲に無いパートのステムを片付けました", log)
+    record.parent.mkdir(exist_ok=True)
+    record.write_text(json.dumps({"files": sorted(keep)}, ensure_ascii=False, indent=1), encoding="utf-8")
     return written
