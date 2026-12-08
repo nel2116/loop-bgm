@@ -19,6 +19,9 @@ MELODY_LEAP = 12                # これ以上の上下を大きな跳躍とみ�
 MELODY_LEAP_RATIO_MAX = 0.10    # 大きな跳躍が音の移動全体に占める割合の上限
 MELODY_LEAP_MIN_COUNT = 2       # 短いメロディで 1 回の跳躍だけで警告しないための下限
 
+# 度数で書くメロディ（phrases）の octave は基準オクターブ 4 に足して -1〜9 に収まる値だけが通る（theory.degree_to_midi）
+DEGREE_OCTAVE_RANGE = (-5, 5)
+
 
 # ---- 補助関数 ----
 
@@ -29,8 +32,8 @@ def note_name(midi):
     """
     nearest = round(midi)
     name = f"{NAMES[nearest % 12]}{nearest // 12 - 1}"
-    diff = round(midi - nearest, 3)
-    return f"{name}{diff:+g}" if diff else name
+    diff = round(midi - nearest, 6)  # notes.json の精度（小数第 6 位）まで出し、境界との差を消さない
+    return f"{name}{diff:+.6g}" if diff else name
 
 
 def is_melody(part):
@@ -99,13 +102,14 @@ def _bars(values):
     return tuple(sorted(set(values)))
 
 
-def _octave_hint(midis, low, high, octave):
+def _octave_hint(midis, low, high, octave, allowed=None):
     """その楽器で鳴らす音すべて（範囲内の音も）を範囲に入れる octave の値。今の octave に足して書く。
 
-    1 オクターブ単位で動かしても収まらないときは文で返す。
+    1 オクターブ単位で動かしても収まらないとき、または結果が allowed (min, max) の外になるときは文で返す。
     """
     lowest, highest = min(midis), max(midis)
-    shifts = range(math.ceil((low - lowest) / 12), math.floor((high - highest) / 12) + 1)
+    shifts = [s for s in range(math.ceil((low - lowest) / 12), math.floor((high - highest) / 12) + 1)
+              if allowed is None or allowed[0] <= octave + s <= allowed[1]]
     if shifts:
         shift = min(shifts, key=abs)
         return f'"octave": {octave + shift}'
@@ -138,7 +142,8 @@ def check_range(ctx):
             phrases.append(f"{instrument_name(inst)}で鳴らせない{kind}の音があります"
                            f"（{', '.join(note_name(m) for m in midis)}。鳴らせるのは {note_name(low)}〜{note_name(high)}）")
             played = [e["midi"] for e in pitched_events(part) if e.get("instrument") == inst]
-            hints.append(_octave_hint(played, low, high, octave))
+            allowed = DEGREE_OCTAVE_RANGE if "phrases" in spec else None
+            hints.append(_octave_hint(played, low, high, octave, allowed))
             bars.extend(b for b, _ in found)
         yield Issue(level="error", check="range", part=part["name"], bars=_bars(bars),
                     message="、".join(phrases), hint=" / ".join(dict.fromkeys(hints)))

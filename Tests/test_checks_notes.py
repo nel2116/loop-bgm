@@ -40,7 +40,7 @@ def test_note_checks_come_first_in_registration_order():
 
 
 @pytest.mark.parametrize("midi, name", [(60, "C4"), (61, "C#4"), (108, "C8"), (21, "A0"), (0, "C-1"),
-                                        (108.5, "C8+0.5"), (59.75, "C4-0.25")])
+                                        (108.5, "C8+0.5"), (59.75, "C4-0.25"), (108.0004, "C8+0.0004")])
 def test_note_name(midi, name):
     assert note_name(midi) == name
 
@@ -96,6 +96,17 @@ def test_hint_adds_to_current_octave_and_keeps_inside_notes_inside():
     # 下げると C4 が範囲外になるなら octave では直せないので文にする。
     events = [event(1, 0.0, 60, "flute"), event(2, 0.0, 108, "flute")]
     assert "octave" not in next(iter(check_range(context(part("lead", events, role="counter"))))).hint
+
+
+def test_hint_does_not_suggest_an_octave_degree_melodies_reject():
+    # 度数のメロディ（phrases）で octave: 5 のグロッケン（G4〜）に C4。octave: 6 は基準オクターブ 10 になり通らないので文にする。
+    events = [event(1, 0.0, 60, "glockenspiel")]
+    ctx = context(part("melody", events, instrument="glockenspiel"),
+                  song_parts=[{"name": "melody", "octave": 5, "phrases": {"A": "1,,,,,"}}])
+    assert "octave" not in next(iter(check_range(ctx))).hint
+    # 通る値（octave: 0 から 1）ならそのまま出す。
+    ctx = context(part("melody", events, instrument="glockenspiel"), song_parts=[{"name": "melody", "phrases": {}}])
+    assert next(iter(check_range(ctx))).hint == '"octave": 1'
 
 
 def test_hint_keeps_a_fractional_octave():
