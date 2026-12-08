@@ -13,7 +13,9 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+from bgm import mix
 from bgm.paths import SR
+from bgm.profiles import PROFILES
 from bgm.render import check_loop, compile_song, load_song, pan_gains, render_song
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -57,6 +59,18 @@ def _normalized_pcm_mix(stems, fixture):
     return sf.read(stream, dtype="float32", always_2d=True)[0], float(gain)
 
 
+def _current_pcm_mix(stems, fixture):
+    # #79 からミックスは用途（usage）に合わせて音を変える。いまの mix・master 段階で合成し、PCM16書き出しも再現する。
+    song = {**fixture, "loop": fixture.get("loop", True),
+            "master": {"gain_db": 0, **fixture.get("master", {})}}
+    profile = PROFILES[fixture.get("usage", "video")]
+    master, info = mix.finish(song, mix.mix_stems(song, {k: v.copy() for k, v in stems.items()}, profile), profile)
+    stream = io.BytesIO()
+    sf.write(stream, master, SR, format="WAV", subtype="PCM_16")
+    stream.seek(0)
+    return sf.read(stream, dtype="float32", always_2d=True)[0], info["gain"]
+
+
 def compare_legacy(old, new, fixture):
     # この歴史的fixtureの意図した変更はbassだけ。その他の差分は許可しない。
     bass = [part for part in fixture["parts"] if part.get("instrument") == "bass"]
@@ -79,10 +93,10 @@ def compare_legacy(old, new, fixture):
         else:
             regression[name] = compare_audio(before, after)
     left_mix, right_mix = _read_stereo(old / "legacy_synth.wav"), _read_stereo(new / "out" / "legacy_synth.wav")
-    # 非対象stemが同一なので、bassだけ置換したmixを同じ正規化で再構成できる必要がある。
+    # 非対象stemが同一なので、旧mixは旧の正規化で、新mixはbassだけ置換したstemをいまのmix段階に通して再構成できる必要がある。
     replaced = dict(old_stems, bass=new_stems["bass"])
     old_expected, old_gain = _normalized_pcm_mix(old_stems, fixture)
-    new_expected, new_gain = _normalized_pcm_mix(replaced, fixture)
+    new_expected, new_gain = _current_pcm_mix(replaced, fixture)
     if not np.array_equal(left_mix, old_expected) or not np.array_equal(right_mix, new_expected):
         raise AssertionError("mix差分をbass置換とピーク正規化だけでは説明できません")
     if np.array_equal(left_mix, right_mix):

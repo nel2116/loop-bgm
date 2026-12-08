@@ -39,6 +39,11 @@ def exact(before, after):
     return {name: {"equal": True, "shape": list(audio.shape)} for name, audio in before.items()}
 
 
+
+def stems_only(audio):
+    """arrays() の結果からマスター（mix）を除く。#79 から旧版とのマスター比較は意味を持たない。"""
+    return {name: a for name, a in audio.items() if name != "mix"}
+
 def cli(folder, log, cwd=ROOT):
     command = [sys.executable, "-X", "utf8", "-m", "bgm", "render", str(folder), "--force", "--no-mp3"]
     process = subprocess.run(command, cwd=cwd, capture_output=True, encoding="utf-8", check=True)

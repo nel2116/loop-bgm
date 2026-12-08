@@ -16,9 +16,9 @@ import numpy as np
 from bgm import render
 
 if __package__:
-    from Tests.verify_accompaniment_render import ROOT, arrays, cli, exact, write_design
+    from Tests.verify_accompaniment_render import ROOT, arrays, cli, exact, stems_only, write_design
 else:
-    from verify_accompaniment_render import ROOT, arrays, cli, exact, write_design
+    from verify_accompaniment_render import ROOT, arrays, cli, exact, stems_only, write_design
 
 BASELINE = "cb1c368248075efd93144577da5db8ca7a8fbd8a"
 CACHE_BASELINE = "6e1964c56aaf54c97ebd192c1ce3f16b183cb9a1"
@@ -200,7 +200,7 @@ def warm_cache(output, scratch):
                 assert stamps(folder)[f"{name}.wav"] == before_times[f"{name}.wav"]
                 assert np.array_equal(before[name], current[name])
         if not new_style:
-            exact(before, current)
+            exact(stems_only(before), stems_only(current))  # マスターは #79 のミックスで変わる
         else:
             assert not np.array_equal(before["chords"], current["chords"])
         forced_command = cli(folder, folder / "forced-cli.log")
@@ -257,7 +257,9 @@ def verify(output):
         cli(output / "old-before", output / "old-before/cli.log", cwd=scratch)
         write_design(output / "old-after", old_design)
         cli(output / "old-after", output / "old-after/cli.log")
-        report["old_audio"] = exact(arrays(output / "old-before", old_design), arrays(output / "old-after", old_design))
+        # #79 からミックスが用途に合わせて音を変えるので、旧版との比較はステムだけにする。
+        report["old_audio"] = exact(stems_only(arrays(output / "old-before", old_design)),
+                                    stems_only(arrays(output / "old-after", old_design)))
     archive = subprocess.check_output(["git", "archive", "--format=zip", CACHE_BASELINE, "bgm"], cwd=ROOT)
     with tempfile.TemporaryDirectory(prefix="loopbgm-pattern-cache-") as temp:
         scratch = Path(temp)

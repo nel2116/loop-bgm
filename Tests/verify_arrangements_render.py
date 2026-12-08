@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from bgm import render  # noqa: E402
-from Tests.verify_accompaniment_render import arrays, exact, write_design  # noqa: E402
+from Tests.verify_accompaniment_render import arrays, exact, stems_only, write_design  # noqa: E402
 from Tests.verify_patterns_render import seam, stamps  # noqa: E402
 
 BASELINE = "738b9809e48d813eea648f40ccd13841b19e92ae"
@@ -163,7 +163,8 @@ def legacy(output, scratch):
         write_design(after, design)
         cli(before, checkout=scratch)
         cli(after)
-        equality = exact(arrays(before, design), arrays(after, design))
+        # #79 からミックスが用途に合わせて音を変えるので、旧版との比較はステムだけにする。
+        equality = exact(stems_only(arrays(before, design)), stems_only(arrays(after, design)))
         assert json.loads((before / "stems/cache.json").read_text()) == json.loads((after / "stems/cache.json").read_text())
         _, current = snapshot(after)
         code = "import json,sys; from bgm.render import load_song,compile_song; print(json.dumps(compile_song(load_song(sys.argv[1])[1])))"
@@ -271,7 +272,7 @@ def legacy_numeric(output, scratch):
         snapshot(folder)
         part = design["parts"][0]
         name = design["meter"] + ":" + part.get("style", part.get("groove"))
-        audio_report[name] = {"arrays": exact(before, after), "loops": {k: seam(v) for k, v in after.items()}}
+        audio_report[name] = {"arrays": exact(stems_only(before), stems_only(after)), "loops": {k: seam(v) for k, v in after.items()}}
     return {"cases": len(cases), "all_supported_styles_grooves_compiled_and_hashes_equal": True, "synth_style_audio": audio_report}
 
 
