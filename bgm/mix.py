@@ -9,7 +9,7 @@ import math
 
 import numpy as np
 
-from .loudness import integrated_lufs
+from .loudness import ABSOLUTE_GATE, BLOCK_SECONDS, RELATIVE_GATE, STEP_SECONDS, k_weight
 from .paths import SR
 from .render import _is_drums, pan_gains
 
@@ -27,8 +27,9 @@ PAN_SPREAD = 0.2                # 同じ役割の 2 つめ以降を既定値か�
 CENTERED_ROLES = ("bass", "melody")   # 仕様 5.4: いくつあっても中央（ずらさない）
 DEFAULT_VOLUME = 0.8
 END_FADE_SECONDS = 0.05
-LUFS_TOLERANCE = 0.05           # 掛けたあとで測り直し、目標とのずれがこれ以下になるまで補正する
-LUFS_MAX_PASSES = 4             # 測り直しの上限回数（ゲートを通る区間が変わる入力でも有限で止める）
+LUFS_TOLERANCE = 0.05           # 目標とのずれがこれ以下のゲインのうち、最も大きいものを選ぶ
+LUFS_GRID_DB = 0.05             # ゲインを探す刻み (dB)。区間が長いときは最大 LUFS_GRID_POINTS 点に粗くする
+LUFS_GRID_POINTS = 2000
 
 
 def _role(part):
@@ -121,13 +122,64 @@ def mix_stems(song, stems, profile):
     return mix
 
 
+def _block_powers(x, sr=SR):
+    """K 特性を掛けた 400 ms ブロックの電力（チャンネルの和）。loudness.integrated_lufs と同じ区切り。"""
+    block, step = int(round(BLOCK_SECONDS * sr)), int(round(STEP_SECONDS * sr))
+    if len(x) < block:
+        return np.zeros(0)
+    y = k_weight(np.asarray(x, np.float64), sr)
+    power = np.concatenate([np.zeros((1, y.shape[1])), np.cumsum(y * y, axis=0)])
+    starts = np.arange(0, len(y) - block + 1, step)
+    return ((power[starts + block] - power[starts]) / block).sum(axis=1)
+
+
+def _gated_lufs(z, gains):
+    """ブロック電力 z の信号に各ゲインを掛けたときの積分ラウドネス（loudness.integrated_lufs と同じゲート）。測れなければ -inf。"""
+    gains = np.asarray(gains, np.float64)[:, None]
+    power = z[None, :] * gains * gains
+    with np.errstate(divide="ignore", invalid="ignore"):
+        loud = -0.691 + 10 * np.log10(power)
+        above = loud > ABSOLUTE_GATE
+        relative = -0.691 + 10 * np.log10((power * above).sum(axis=1) / above.sum(axis=1)) + RELATIVE_GATE
+        gated = above & (loud > relative[:, None])
+        lufs = -0.691 + 10 * np.log10((power * gated).sum(axis=1) / gated.sum(axis=1))
+    return np.where(np.isfinite(lufs), lufs, -np.inf)
+
+
+def _loudness_gain(z, target, limit):
+    """積分ラウドネスを target に合わせるゲイン（limit 以下）。測れないなら None。
+
+    ゲインを変えるとゲートを通るブロックが変わり、ラウドネスはゲインに比例しない（増やしても減らしても構成が変わる）。
+    そこで、測れる最小のゲインから limit までを LUFS_GRID_DB 刻みで調べ、各点からゲートの構成を固定したときの
+    補正ゲインを候補にして、目標との差が LUFS_TOLERANCE 以下の最大の候補（なければ差が最小の候補）を選ぶ。
+    K 特性の FFT は 1 回だけで、ゲインごとの評価はブロック電力のスケールで済む。
+    """
+    loudest = float(z.max()) if len(z) else 0.0
+    if loudest <= 0:
+        return None
+    low = math.sqrt(10 ** ((ABSOLUTE_GATE + 0.691) / 10) / loudest)   # これ未満では全ブロックがゲート未満
+    if low >= limit:
+        return None
+    span = 20 * math.log10(limit / low)
+    count = min(LUFS_GRID_POINTS, int(math.ceil(span / LUFS_GRID_DB)) + 1)
+    grid = limit * 10 ** (-np.linspace(0, span, count) / 20)
+    measured = _gated_lufs(z, grid)
+    ok = np.isfinite(measured)
+    if not ok.any():
+        return None
+    candidates = np.minimum(grid[ok] * 10 ** ((target - measured[ok]) / 20), limit)
+    candidates = np.unique(np.concatenate([candidates, [limit]]))[::-1]   # 大きい順
+    error = np.abs(_gated_lufs(z, candidates) - target)
+    within = np.flatnonzero(error <= LUFS_TOLERANCE)
+    return float(candidates[within[0] if len(within) else int(np.argmin(error))])
+
+
 def finish(song, mixed, profile):
     """ループしない曲は先に終わりをフェードし、その音の積分ラウドネスを profile.lufs に合わせる。
 
-    サンプルピークが PEAK_CEILING_DB を超えるなら超えない所まで下げる（リミッターは使わない）。
-    絶対ゲート（-70 LUFS）を通る区間は音量で変わるので、掛けたあとで測り直して補正する（測定は最大 LUFS_MAX_PASSES 回）。
-    元の音量では測れない（全区間がゲート未満の）入力は、まずピークを PEAK_CEILING_DB にそろえてから測る。
-    無音や短くてそれでも測れない入力はピークをそろえたまま。最後に master.gain_db の減衰だけを掛ける。
+    サンプルピークが PEAK_CEILING_DB を超えないゲインの中で探す（リミッターは使わない。届かなければ差が最小のゲイン）。
+    探し方は _loudness_gain。無音や短くて測れない入力はピークを PEAK_CEILING_DB にそろえる。
+    最後に master.gain_db の減衰だけを掛ける。
     """
     mix = mixed
     if not song["loop"]:
@@ -137,19 +189,8 @@ def finish(song, mixed, profile):
     gain = 1.0
     if peak > 0:
         limit = 10 ** (PEAK_CEILING_DB / 20) / peak
-        gain = min(gain, limit)   # 元から目標に合っていてもピークの上限は守る
-        lufs = integrated_lufs(mix * np.float32(gain))
-        if not math.isfinite(lufs):
-            gain = limit
-            lufs = integrated_lufs(mix * np.float32(gain))
-        for _ in range(LUFS_MAX_PASSES):
-            if not math.isfinite(lufs) or abs(lufs - profile.lufs) <= LUFS_TOLERANCE:
-                break
-            corrected = min(gain * 10 ** ((profile.lufs - lufs) / 20), limit)
-            if corrected == gain:
-                break
-            gain = corrected
-            lufs = integrated_lufs(mix * np.float32(gain))
+        found = _loudness_gain(_block_powers(mix), profile.lufs, limit)
+        gain = limit if found is None else found
     gain *= 10 ** (min(0, song["master"]["gain_db"]) / 20)
     mix *= np.float32(gain)
     return mix, {"gain": float(gain)}

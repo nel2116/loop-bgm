@@ -206,6 +206,36 @@ def test_finish_keeps_peak_ceiling_when_already_on_target():
     assert sample_peak_db(master) == pytest.approx(-1.0, abs=1e-3)
 
 
+def segment(seconds, lufs):
+    n = int(seconds * SR)
+    x = np.repeat(np.sin(2 * np.pi * 1000 * np.arange(n) / SR)[:, None], 2, axis=1)
+    return x * 10 ** ((lufs - integrated_lufs(x)) / 20)
+
+
+def test_finish_searches_attenuation_when_gating_changes():
+    """上限で測ると目標に届かなくても、下げてゲートの構成が変わると届く入力は、下げて合わせる（Codex 指摘）。"""
+    x = np.concatenate([segment(0.4, -4), segment(12, -32), segment(47.6, -69)]).astype(np.float32)
+    x *= np.float32(10 ** (-1 / 20) / np.abs(x).max())
+    assert integrated_lufs(x) < PROFILES["game"].lufs - 1
+    master, _ = mix.finish(song_for("game"), x, PROFILES["game"])
+    assert integrated_lufs(master) == pytest.approx(PROFILES["game"].lufs, abs=0.1)
+    assert sample_peak_db(master) <= -1.0
+
+
+def test_gain_search_weights_the_song_once_and_matches_integrated_lufs(monkeypatch):
+    """K 特性の FFT は 1 回だけ。ゲインごとの評価は integrated_lufs と一致する（Codex 指摘）。"""
+    x = np.concatenate([segment(2, -30), segment(6, -72)]).astype(np.float32)
+    calls = []
+    original = mix.k_weight
+    monkeypatch.setattr(mix, "k_weight", lambda *a, **k: calls.append(1) or original(*a, **k))
+    mix.finish(song_for("game"), x.copy(), PROFILES["game"])
+    assert len(calls) == 1
+    z = mix._block_powers(x)
+    gains = [1.0, 10.0, 100.0]
+    expected = [integrated_lufs(x * np.float32(g)) for g in gains]
+    assert mix._gated_lufs(z, gains) == pytest.approx(expected, abs=1e-3)
+
+
 def test_finish_stops_at_peak_ceiling():
     """ピークの大きい信号は目標に届かなくても -1 dBFS で頭打ち。"""
     x = tone(1000, amp=0.01)
