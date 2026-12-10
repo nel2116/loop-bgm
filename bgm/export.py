@@ -195,6 +195,13 @@ def write_outputs(folder, song, master, profile, *, mp3=True, log=print):
     if previous is not None:
         _rotate_history(folder, previous)
     _clean_old_layout(folder, song, log)
+    # 新しい音に前の曲の検査結果が残らないよう、マスターを書き換える前に古い report.json を消す
+    # （この後の書き出しで止まっても、report.json が無いので古い結果と取り違えない）
+    report = out / "report.json"
+    try:
+        report.unlink(missing_ok=True)
+    except OSError as e:
+        raise OSError(f"古い検査結果 {report} を消せませんでした: {e}") from e
     sf.write(out_wav, master, SR, subtype="PCM_16")
     shutil.copy2(folder / "song.json", folder / "last_song.json")
     written = {"wav": out_wav}

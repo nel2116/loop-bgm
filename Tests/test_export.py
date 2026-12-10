@@ -393,3 +393,18 @@ def test_long_stem_names_fit_with_number_and_extension(tmp_path):
     assert all(len(f) <= 255 for f in files.values())
     assert files[names[1]] == "a" * 249 + "_2.wav"
     assert files[names[3]] == "b" * 249 + "_2.wav"
+
+
+def test_old_report_is_removed_before_the_master_is_replaced(tmp_path):
+    """マスター WAV を書き換えた後で追加出力に失敗しても、前の曲の report.json を新しい音の結果と取り違えない。"""
+    folder, song = make_folder(tmp_path, "game")
+    write(folder, song, master())
+    report = folder / "out" / "report.json"
+    report.write_text('{"song": "ex"}', encoding="utf-8")
+    ogg = folder / "out" / "ex.ogg"
+    ogg.unlink()
+    ogg.mkdir()  # OGG の置き換えで止まるようにする
+    with pytest.raises(OSError):
+        write(folder, song, master(1.0))
+    assert sf.info(folder / "out" / "ex.wav").frames == len(master(1.0))
+    assert not report.exists()

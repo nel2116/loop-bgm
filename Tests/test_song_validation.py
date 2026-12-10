@@ -156,3 +156,12 @@ def test_empty_unused_drum_voice_and_missing_bars_remain_valid(tmp_path):
     _, song = load_song(str(write_song(tmp_path, data)))
     for part in song["parts"]:
         assert not np.any(render_part(part, song))
+
+
+@pytest.mark.parametrize("song_id", ["MYSONG~1", "a~b", "~"])
+def test_song_id_cannot_look_like_a_windows_short_name(tmp_path, song_id):
+    """~ を含む曲 ID は 8.3 短縮名（MYSONG~1.OGG）として別のファイルを指し得るので、読み込みで止める。"""
+    data = copy.deepcopy(BASE)
+    data["id"] = song_id
+    with pytest.raises(SongError, match="~"):
+        load_song(str(write_song(tmp_path, data)))
