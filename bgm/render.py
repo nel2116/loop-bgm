@@ -41,6 +41,19 @@ def song_dir(ref: str) -> Path:
     return (SONGS / ref).resolve()
 
 
+_WINDOWS_DEVICES = {"CON", "PRN", "AUX", "NUL", *(f"{p}{d}" for p in ("COM", "LPT") for d in "123456789¹²³")}
+
+
+def _is_file_name(name):
+    """曲 ID が out/ の中の 1 つのファイル名として使えるか（out/ の外を指したり、Windows で別のファイルになったりしない）。
+
+    ~ は 8.3 短縮名（MYSONG~1.OGG）に見えて別のファイルを指し得るので使わせない。
+    """
+    if re.search(r'[\\/:*?"<>|~\x00-\x1f]', name) or name.endswith((".", " ")) or name.strip(" .") == "":
+        return False
+    return name.split(".")[0].strip(" ").upper() not in _WINDOWS_DEVICES
+
+
 def load_song(ref: str):
     d = song_dir(ref)
     f = d / "song.json"
@@ -56,6 +69,9 @@ def load_song(ref: str):
     song.setdefault("id", d.name)
     if not isinstance(song["id"], str) or not song["id"]:
         raise SongError(f"song.json の id は空でない文字列にしてください（いまは{_kind(song['id'])}です）")
+    if not _is_file_name(song["id"]):
+        raise SongError(f"song.json の id「{song['id']}」は書き出すファイルの名前になるので、1 つのファイル名にしてください"
+                        "（/ \\ : * ? \" < > | ~ と制御文字は使えず、. や空白で終われず、CON・NUL などの予約名は使えません）")
     if is_structured(song):
         _, bars, beats = _structure(song)
         song["bars"], song["beats_per_bar"] = bars, beats

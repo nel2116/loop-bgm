@@ -1,11 +1,12 @@
 # Setup, tests and CI
 
-<!-- last-reviewed: 2026-11-14 -->
+<!-- last-reviewed: 2026-12-08 -->
 
 ## Setup
 
 ```powershell
 ./setup.ps1                     # creates .venv (Python 3.12+) and runs pip install -e .[dev]
+                                # re-run it when pyproject.toml dependencies change (e.g. mutagen, #80)
 .venv/Scripts/python -m bgm fetch xylophone contrabass_pizz   # download only the instruments you need
 .venv/Scripts/python -m bgm fetch                              # or all of them (about 1.2 GB)
 ```
@@ -18,7 +19,7 @@
 .venv/Scripts/python -m bgm render <song> --no-mp3   # songs/<song>/song.json, or a path to a folder or song.json
 ```
 
-Output: `songs/<song>/out/<song>.wav` (loop, 44.1 kHz/16 bit) and `out/report.json` (checks and metrics), `build/notes.json` (the compiled notes), per-part stems in `stems/` with a hash cache (unchanged parts are reused), the previous render in `history/`. MP3 (`out/<song>.mp3`) needs `ffmpeg` on `PATH`. `song.json` must name a `usage` (`video`, `game` or `trpg`). The render prints a seam check line (`つなぎ目 OK` or `注意: ...`).
+Output: `songs/<song>/out/<song>.wav` (loop, 44.1 kHz/16 bit) and `out/report.json` (checks and metrics), `build/notes.json` (the compiled notes), per-part stems in `stems/` with a hash cache (unchanged parts are reused), the previous render in `history/`. Depending on `usage`, also `out/<song>.ogg` (loop tags), `out/<song>.mp3` and a 10-minute version `out/<song>_10min.wav`/`.mp3`, and always the stems in `out/stems/` (`docs/design/phase2-pipeline.md`, "Outputs (#80)"). No `ffmpeg` is needed. `song.json` must name a `usage` (`video`, `game` or `trpg`). The render prints a seam check line (`つなぎ目 OK` or `注意: ...`).
 
 ## Local listening
 
@@ -42,6 +43,7 @@ Remote access and the full listening UI are separate tasks.
 | `.venv/Scripts/python -m ruff check .` | lint | seconds |
 
 - Engine tests are `Tests/test_*.py`. They must not need downloaded samples: use the synth instruments (`bass`, `pad`, `square`, ...) and synth drums (`kick`, `snare`, `hat`, ...). A test that needs samples is marked `@pytest.mark.samples` and is skipped in CI.
+- `Tests/conftest.py` sets `LOOPBGM_LONG_SECONDS=6` so that rendering a `video`/`trpg` song in a test writes a 6-second long version instead of 10 minutes (child processes inherit it). Only the `slow` test in `Tests/test_export.py` checks the real length.
 - `Tests/` is one folder for everything: on Windows `tests/` and `Tests/` are the same folder.
 
 ## Phase 1 audio regression
